@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
@@ -45,10 +46,14 @@ def bind_steering_contract(
     inputs: dict[str, dict[str, dict]],
     *,
     enabled: bool,
+    maximum: float = 1.0,
 ) -> tuple[dict, ...]:
-    """Attach the existing scale-only contract to text-forward graph input maps."""
+    """Attach the per-request steering scale parameter to text-forward graph input maps."""
     if not enabled:
         return ()
+    max_scale = float(maximum)
+    if not math.isfinite(max_scale) or max_scale <= 0.0:
+        raise ValueError("steering scale maximum must be a finite positive float")
     steering_binding = c.binding(
         STEERING_BUFFER,
         p.CORE_PARAMETER,
@@ -58,7 +63,7 @@ def bind_steering_contract(
     for kind, kind_inputs in inputs.items():
         if kind in TEXT_FORWARD_GRAPH_KINDS:
             kind_inputs[STEERING_BUFFER] = steering_binding
-    return (c.core_parameter(STEERING_PARAMETER, 0.0, minimum=0.0, maximum=1.0),)
+    return (c.core_parameter(STEERING_PARAMETER, 0.0, minimum=0.0, maximum=max_scale),)
 
 
 def gather_token_steering_scale(
@@ -482,4 +487,192 @@ def project_subspace_steering(
     return _project_subspace_steering_torch(
         output, basis_2d, strength, token_scale, gain_delta=gain_delta,
         read_input=read_input, read_basis=read_basis, inplace=inplace,
+    )
+
+
+@triton.jit
+def _project_hc_mean_steering_kernel(
+    InPtr,
+    OutPtr,
+    DirPtr,
+    ScalePtr,
+    StrengthPtr,
+    strength,
+    in_row_stride,
+    in_copy_stride,
+    out_row_stride,
+    out_copy_stride,
+    scale_row_stride,
+    COPIES: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    STRENGTH_IS_TENSOR: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
+    out_row = OutPtr + row * out_row_stride
+    in_c_stride = in_copy_stride.to(tl.int64)
+    out_c_stride = out_copy_stride.to(tl.int64)
+    if InPtr is None:
+        in_row = out_row
+    else:
+        in_row = InPtr + row * in_row_stride
+    if s == 0.0:
+        if InPtr is not None:
+            # Preserve disabled-row bits without converting NaN payloads or signed zeros.
+            bits: tl.constexpr = tl.uint32 if OutPtr.dtype.element_ty == tl.float32 else tl.uint16
+            for copy in tl.static_range(COPIES):
+                src = (in_row + copy * in_c_stride).to(tl.pointer_type(bits))
+                dst = (out_row + copy * out_c_stride).to(tl.pointer_type(bits))
+                for start in range(0, HIDDEN, BLOCK_D):
+                    cols = start + tl.arange(0, BLOCK_D)
+                    mask = cols < HIDDEN
+                    tl.store(dst + cols, tl.load(src + cols, mask, other=0), mask)
+        return
+
+    inv_copies: tl.constexpr = 1.0 / COPIES
+    coeff = tl.full((), 0.0, tl.float32)
+    for start in range(0, HIDDEN, BLOCK_D):
+        cols = start + tl.arange(0, BLOCK_D)
+        mask = cols < HIDDEN
+        mean = tl.load(in_row + cols, mask, other=0.0).to(tl.float32)
+        for copy in tl.static_range(1, COPIES):
+            mean += tl.load(in_row + copy * in_c_stride + cols, mask, other=0.0).to(tl.float32)
+        mean *= inv_copies
+        d = tl.load(DirPtr + cols, mask, other=0.0).to(tl.float32)
+        coeff += tl.sum(mean * d, 0)
+    if STRENGTH_IS_TENSOR:
+        coeff *= s * tl.load(StrengthPtr).to(tl.float32)
+    else:
+        coeff *= s * tl.cast(strength, tl.float32)
+
+    for start in range(0, HIDDEN, BLOCK_D):
+        cols = start + tl.arange(0, BLOCK_D)
+        mask = cols < HIDDEN
+        delta = coeff * tl.load(DirPtr + cols, mask, other=0.0).to(tl.float32)
+        for copy in tl.static_range(COPIES):
+            x = tl.load(in_row + copy * in_c_stride + cols, mask, other=0.0).to(tl.float32)
+            tl.store(out_row + copy * out_c_stride + cols, x - delta, mask)
+
+
+def _project_hc_mean_steering_torch(
+    folded: torch.Tensor,
+    direction: torch.Tensor,
+    strength: float | torch.Tensor,
+    token_scale: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
+    copies = folded.shape[1]
+    fixed = _fixed_rows(folded)
+    if fixed:
+        scale = token_scale
+        projected = folded.float()
+    else:
+        out = folded if inplace else folded.clone(memory_format=torch.contiguous_format)
+        rows = torch.nonzero(token_scale[:, 0], as_tuple=True)[0]
+        if not rows.numel():
+            return out
+        scale = token_scale.index_select(0, rows)
+        projected = folded.index_select(0, rows).float()
+    if isinstance(strength, torch.Tensor) or strength != 0.0:
+        d = direction.float()
+        mean = projected[:, 0, :]
+        for copy in range(1, copies):
+            mean = mean + projected[:, copy, :]
+        mean = mean * (1.0 / copies)
+        coeff = (mean @ d).unsqueeze(1) * (scale * strength)
+        projected = projected - (coeff * d.unsqueeze(0)).unsqueeze(1)
+    steered = projected.to(folded.dtype)
+    if fixed:
+        return torch.where(scale.unsqueeze(-1) != 0.0, steered, folded, out=folded if inplace else None)
+    return out.index_copy_(0, rows, steered)
+
+
+def project_hc_mean_steering(
+    folded: torch.Tensor,
+    direction: torch.Tensor,
+    strength: float | torch.Tensor,
+    token_scale: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Project out the scaled direction component of the copy mean from all hyper-connection copies.
+
+    Given ``folded`` with shape ``[T, C, H]`` (power-of-two ``C``), computes the copy mean
+    ``h = mean_c(folded)`` in FP32 and subtracts ``(token_scale * strength) * (h . d) * d``
+    from every copy, shifting the copy mean by the exact rank-1 term while preserving
+    inter-copy differences. Zero-scale rows retain their original bits, including signed
+    zeros and NaN payloads.
+    """
+    if (
+        folded.ndim != 3
+        or direction.ndim != 1
+        or direction.shape[0] != folded.shape[2]
+        or token_scale.shape != (folded.shape[0], 1)
+        or token_scale.dtype != torch.float32
+    ):
+        raise ValueError("expected folded [T,C,H], direction [H], and FP32 token_scale [T,1]")
+    tokens, copies, hidden = folded.shape
+    if copies < 1 or (copies & (copies - 1)) != 0:
+        raise ValueError(f"hyper-connection copy count must be a power of two, got {copies}")
+    if direction.device != folded.device or token_scale.device != folded.device:
+        raise ValueError("hyper-connection steering operands must reside on the same device as folded")
+    tensor_strength = isinstance(strength, torch.Tensor)
+    if tensor_strength:
+        _check_strength(strength, 1, folded.device)
+    else:
+        strength = float(strength)
+        if strength == 0.0:
+            return folded
+    if inplace:
+        if (
+            (copies > 1 and folded.stride(1) < hidden * folded.stride(2))
+            or (tokens > 1 and folded.stride(0) < copies * folded.stride(1))
+        ):
+            raise ValueError("in-place hyper-connection steering requires non-overlapping rows and copies")
+        protected = [direction, token_scale]
+        if tensor_strength:
+            protected.append(strength)
+        check_projection_storage(
+            folded,
+            tuple(protected),
+            "in-place hyper-connection steering output must not overlap steering operands",
+        )
+
+    if (
+        folded.device.type == "cuda"
+        and folded.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and folded.stride(2) == 1
+        and direction.dtype == torch.float32
+        and direction.is_contiguous()
+        and copies <= 16
+    ):
+        out = folded if inplace else torch.empty_like(folded, memory_format=torch.contiguous_format)
+        if tokens == 0 or hidden == 0:
+            return out
+        block_d = min(1024, triton.next_power_of_2(hidden))
+        num_warps = 8 if block_d >= 1024 else 4
+        strength_ptr = strength if tensor_strength else direction
+        torch.library.wrap_triton(_project_hc_mean_steering_kernel)[(tokens,)](
+            None if inplace else folded,
+            out,
+            direction,
+            token_scale,
+            strength_ptr,
+            0.0 if tensor_strength else strength,
+            out.stride(0) if inplace else folded.stride(0),
+            out.stride(1) if inplace else folded.stride(1),
+            out.stride(0),
+            out.stride(1),
+            token_scale.stride(0),
+            COPIES=copies,
+            HIDDEN=hidden,
+            STRENGTH_IS_TENSOR=tensor_strength,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        return out
+    return _project_hc_mean_steering_torch(
+        folded, direction, strength, token_scale, inplace=inplace,
     )

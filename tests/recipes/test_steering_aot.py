@@ -451,3 +451,150 @@ def test_tensor_strength_requires_one_fp32_value(strength):
 def test_tensor_strength_must_share_output_device():
     with pytest.raises(ValueError, match="same device"):
         project_subspace_steering(torch.ones(1, 2), torch.ones(2), torch.ones(1, device="meta"), torch.ones(1, 1))
+
+
+def _write_glp_v3_test_gguf(tmp_path, *, hidden=5120, layer_scales="1:1.0,2:1.5,3:0.75"):
+    import hashlib
+    import struct
+
+    def _s(text: str) -> bytes:
+        b = text.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    def _kv_str(k: str, v: str) -> bytes:
+        return _s(k) + struct.pack("<I", 8) + _s(v)
+
+    def _kv_u32(k: str, v: int) -> bytes:
+        return _s(k) + struct.pack("<II", 4, v)
+
+    def _kv_f32(k: str, v: float) -> bytes:
+        return _s(k) + struct.pack("<If", 6, v)
+
+    dirs = {}
+    blobs = {}
+    for layer_id in (1, 2, 3):
+        vec = torch.zeros(hidden, dtype=torch.float32)
+        vec[layer_id - 1] = 1.0
+        dirs[layer_id] = vec
+        blobs[layer_id] = vec.numpy().tobytes()
+    h = hashlib.sha256()
+    for lid in sorted(blobs):
+        h.update(blobs[lid])
+
+    kvs = [
+        _kv_str("general.architecture", "controlvector"),
+        _kv_u32("general.alignment", 32),
+        _kv_str("controlvector.model_hint", "deepseek_v41"),
+        _kv_str("glp.mode", "project"),
+        _kv_u32("glp.spec_version", 3),
+        _kv_str("glp.hook_point", "hc_fold_pre_engram"),
+        _kv_f32("glp.alpha_default", 1.0),
+        _kv_u32("glp.rank", 1),
+        _kv_str("glp.layer_ids_zero_based", "1,2,3"),
+        _kv_str("glp.layer_scales", layer_scales),
+        _kv_str("glp.content_sha256", h.hexdigest()),
+    ]
+    header = bytearray(b"GGUF") + struct.pack("<IQQ", 3, len(blobs), len(kvs))
+    for item in kvs:
+        header += item
+    data = bytearray()
+    for lid in sorted(blobs):
+        pad = (-len(data)) % 32
+        if pad:
+            data += b"\x00" * pad
+        rel = len(data)
+        header += _s(f"direction.{lid}") + struct.pack("<IQ", 1, hidden) + struct.pack("<IQ", 0, rel)
+        data += blobs[lid]
+    hpad = (-len(header)) % 32
+    if hpad:
+        header += b"\x00" * hpad
+    path = tmp_path / "glp_v3.gguf"
+    path.write_bytes(bytes(header) + bytes(data))
+    return path
+
+
+class _GlpSteeringStage:
+    def __init__(self, steering):
+        self.layer = SimpleNamespace(steering=steering)
+
+    def __call__(self, attn_in, folded_in, scale):
+        from hyperflare_recipes.recipes.deepseek41.steering import steer_hc_fold
+
+        return (
+            steer_attention(attn_in, self.layer.steering, scale),
+            steer_hc_fold(folded_in, self.layer.steering, scale),
+        )
+
+
+def test_glp_v3_rebuild_views_are_replicated(tmp_path):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41.weights import ModelWeights, annotate_deepseek41_weights
+    from ignition.preparation.rebuild_manifest import Replicated, declare_weights, declared_views, lookup_partition
+
+    sidecar = SteeringSidecar.load(_write_glp_v3_test_gguf(tmp_path, hidden=4), torch.device("cpu"), hidden_size=4)
+    weights = ModelWeights(
+        config=SimpleNamespace(text=dict(vocab_size=128, o_groups=2, moe_intermediate_size=64)),
+        shard=TensorParallelShard(0, 2), embedding=torch.ones(128, 4), norm=torch.ones(4), head=torch.ones(64, 4),
+        layers=(), draft=None, allocated_bytes=0, steering=sidecar,
+    )
+    annotate_deepseek41_weights(weights, lcm_shards=2)
+    declaration = declare_weights(weights, components=("steering",))
+    views = {name: tensor for name, _, tensor, _, _ in declared_views(declaration)}
+    expected = {}
+    for i, layer in sidecar.layers.items():
+        for field in ("alpha_tensor", "direction", "fold_alpha_tensor", "fold_direction"):
+            tensor = getattr(layer, field)
+            if tensor is not None:
+                expected[f"weights.steering.layers[{i}].{field}"] = tensor
+    assert views.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert views[name] is tensor
+        assert lookup_partition(tensor) == Replicated()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
+@torch.no_grad()
+def test_compiled_glp_v3_cuda_graph_rebinds_attn_and_fold(tmp_path):
+    device = torch.device("cuda")
+    hidden = 5120
+    path = _write_glp_v3_test_gguf(tmp_path, hidden=hidden)
+    layers = SteeringSidecar.load(path, device, hidden_size=hidden, layer_count=40).layers
+    # Layers 1 and 2 both have (has_attention=True, has_fold=True) with distinct directions and alphas.
+    first, second = (_GlpSteeringStage(layers[1]), _GlpSteeringStage(layers[2]))
+    stages = (first, second, first)
+
+    attn_in = torch.full((3, hidden), 2.0, device=device, dtype=torch.bfloat16)
+    attn_in[2, :2] = torch.tensor([0x8000, 0x7FC1], device=device, dtype=torch.uint16).view(torch.bfloat16)
+    folded_in = torch.full((3, 4, hidden), 4.0, device=device, dtype=torch.bfloat16)
+    folded_in[:, 1, :] = 6.0  # mean across copies [4, 6, 4, 4] = 4.5
+    folded_in[2, 0, :2] = torch.tensor([0x8000, 0x7FC1], device=device, dtype=torch.uint16).view(torch.bfloat16)
+    scale = torch.zeros((3, 1), device=device, dtype=torch.float32)
+    args = (attn_in, folded_in, scale)
+
+    compiled = aot_forward(first, example_args=args, options={"compile_threads": 1, "max_autotune": False})
+    for stage in stages:
+        assert compiled.guard_check(stage, args)
+        compiled(stage, args)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [compiled(stage, args) for stage in stages]
+
+    # Expected per stage:
+    # layer 1: attn uses d2 (col 1, alpha 1.5), fold uses d1 (col 0, alpha 1.0)
+    # layer 2: attn uses d3 (col 2, alpha 0.75), fold uses d2 (col 1, alpha 1.5)
+    stage_specs = ((1, 1.5, 0, 1.0), (2, 0.75, 1, 1.5), (1, 1.5, 0, 1.0))
+    for scales in ((1.0, 2.0, -0.0), (0.0, 0.0, 0.0)):
+        scale.copy_(torch.tensor(scales, device=device, dtype=torch.float32).unsqueeze(1))
+        graph.replay()
+        s = scale[:2, 0]
+        for (att_out, fold_out), (att_col, att_alpha, fold_col, fold_alpha) in zip(outputs, stage_specs, strict=True):
+            exp_att = attn_in.clone()
+            exp_att[:2, att_col] = (2.0 * (1.0 - s * att_alpha)).to(torch.bfloat16)
+            assert torch.equal(att_out.view(torch.uint16), exp_att.view(torch.uint16))
+
+            exp_fold = folded_in.clone()
+            delta = (4.5 * s * fold_alpha).unsqueeze(1)  # mean across 4 copies is 4.5
+            exp_fold[:2, :, fold_col] = (folded_in[:2, :, fold_col].float() - delta).to(torch.bfloat16)
+            assert torch.equal(fold_out.view(torch.uint16), exp_fold.view(torch.uint16))

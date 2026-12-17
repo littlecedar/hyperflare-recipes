@@ -114,7 +114,7 @@ from .engram import (
     PreparedTableRequests,
     _engram_order_after,
 )
-from .steering import LayerSteering, steer_attention, steer_shared_expert
+from .steering import LayerSteering, steer_attention, steer_hc_fold, steer_shared_expert
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .trellismx import has_trellismx_p8_attachment
 
@@ -3361,6 +3361,11 @@ class PreparedLayer:
         self.has_valid_tokens = False
         self.metadata = metadata
         self.steering = steering
+        if steering is not None and steering.has_fold:
+            if defer_post:
+                raise ValueError("fold-steered DeepSeek V4.1 layer requires defer_post=False")
+            if defer_mlp_b:
+                raise ValueError("fold-steered DeepSeek V4.1 layer requires defer_mlp_b=False")
         self.image_mask = (
             torch.zeros(metadata.token_ids.shape, dtype=torch.bool, device=metadata.token_ids.device)
             if mode == "prefill" and weights.experts.vision_correction is not None
@@ -5931,10 +5936,11 @@ class PreparedLayer:
         if token_scale is None:
             token_scale = half_scale
         steering = getattr(self, "steering", None)
-        if steering is not None and token_scale is None:
+        has_shared = bool(steering is not None and steering.has_shared)
+        if has_shared and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         concurrent_shared = getattr(self, "concurrent_shared", None)
-        preinit_scatter = bool(getattr(self, "prefill_shared_preinit_scatter", False) and steering is None)
+        preinit_scatter = bool(getattr(self, "prefill_shared_preinit_scatter", False) and not has_shared)
         csf_kw = {}
         joined_csf_storage = reuse_w1_storage
         if reuse_w1_storage is not None:
@@ -5970,7 +5976,7 @@ class PreparedLayer:
             return (out_tensor, r_ids)
 
         def _combine(routed_out, shared_out):
-            if steering is not None:
+            if has_shared:
                 return routed_out + steer_shared_expert(shared_out, steering, token_scale)
             return routed_out + shared_out
 
@@ -6030,7 +6036,7 @@ class PreparedLayer:
                 selected_logits=None,
                 image_mask=None,
             )
-            if steering is None and getattr(self.shared, "supports_residual", False):
+            if not has_shared and getattr(self.shared, "supports_residual", False):
                 return _ret(self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids)
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
             return _ret(_combine(routed, shared), route_ids)
@@ -6086,7 +6092,7 @@ class PreparedLayer:
                 selected_logits=None,
                 image_mask=None,
             )
-            if steering is None and getattr(self.shared, "supports_residual", False):
+            if not has_shared and getattr(self.shared, "supports_residual", False):
                 return _ret(self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids)
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
             return _ret(_combine(routed, shared), route_ids)
@@ -6119,7 +6125,7 @@ class PreparedLayer:
         routed = _call_experts(
             vals_full_bf16, route_ids, route_weights, router_logits=None, selected_logits=None, image_mask=None
         )
-        if steering is None and getattr(self.shared, "supports_residual", False):
+        if not has_shared and getattr(self.shared, "supports_residual", False):
             return _ret(self.shared(vals_full_bf16, residual=routed), route_ids)
         shared = self.shared(vals_full_bf16)
         return _ret(_combine(routed, shared), route_ids)
@@ -6138,10 +6144,15 @@ class PreparedLayer:
         engram_gathered=None,
         ffn_engram_overlaps=None,
         shard_inputs=None,
+        token_scale=None,
     ):
         s_tok = self.shard_tokens
         steering = getattr(self, "steering", None)
-        token_scale = getattr(metadata, "steering_scale", None)
+        has_attn = bool(steering is not None and steering.has_attention)
+        has_shared = bool(steering is not None and steering.has_shared)
+        has_fold = bool(steering is not None and steering.has_fold)
+        if token_scale is None:
+            token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         if self.engram is not None:
@@ -6164,7 +6175,7 @@ class PreparedLayer:
                 norm_full, metadata, selection, indices=indices, window_cache=window_cache
             )
             attention_output = self.attention_reduce(attended)
-        if steering is not None:
+        if has_attn:
             scale_sh = torch.index_select(token_scale, 0, self.shard_rows)
             attention_output = steer_attention(attention_output, steering, scale_sh)
         next_mix = torch.empty_like(attn_mix)
@@ -6231,7 +6242,7 @@ class PreparedLayer:
                 pending_engrams.append((cr_e, p_eng, st_e))
                 eng_dep = p_eng.output
         partial, route_ids = self._run_ffn_gathered(
-            vals_full, meta_full, **({} if steering is None else {"token_scale": token_scale})
+            vals_full, meta_full, **({} if not has_shared else {"token_scale": token_scale})
         )
         if pending_engrams:
             mlp_dep = partial
@@ -6242,7 +6253,16 @@ class PreparedLayer:
             mlp_sh = self.mlp_reduce(partial, dependencies=(mlp_dep,))
         else:
             mlp_sh = self.mlp_reduce(partial)
-        incoming = (self.post(mlp_sh, residual, post, comb),) if self.post is not None else (mlp_sh, residual, post, comb)
+        if self.post is not None:
+            folded = self.post(mlp_sh, residual, post, comb)
+            if has_fold:
+                scale_sh = torch.index_select(token_scale, 0, self.shard_rows)
+                folded = steer_hc_fold(folded, steering, scale_sh)
+            incoming = (folded,)
+        else:
+            if has_fold:
+                raise ValueError("fold-steered decoder layer requires materialized post fold (defer_post=False)")
+            incoming = (mlp_sh, residual, post, comb)
         return incoming, next_mix, records, selection
 
     def _run_row_shard_dma(
@@ -6283,6 +6303,8 @@ class PreparedLayer:
         s_tok = self.shard_tokens
         h = self.half_tokens
         steering = getattr(self, "steering", None)
+        has_attn = bool(steering is not None and steering.has_attention)
+        has_fold = bool(steering is not None and steering.has_fold)
         if token_scale is None:
             token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
@@ -7137,7 +7159,7 @@ class PreparedLayer:
                 )
                 if ph_wo_holder:
                     wo_kw = {"output_weight": ph_wo_holder[0]}
-                if steering is not None:
+                if has_attn:
                     att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
@@ -7212,7 +7234,7 @@ class PreparedLayer:
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
-                if steering is not None:
+                if has_attn:
                     att_b = steer_attention(att_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
                 next_mix_b = torch.empty_like(attn_mix_b)
                 res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
@@ -7721,7 +7743,7 @@ class PreparedLayer:
                                 else _start_kv(1, kv_b_sh, (*kv_b_base_deps, _kv_t(kv_b_sh)))
                             )
                         src_kw_b = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
-                if steering is not None:
+                if has_attn:
                     att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
@@ -7752,7 +7774,7 @@ class PreparedLayer:
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
-                if steering is not None:
+                if has_attn:
                     att_b = steer_attention(att_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
                 next_mix_b = torch.empty_like(attn_mix_b)
                 res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
@@ -8114,7 +8136,7 @@ class PreparedLayer:
                 )
                 if ph_wo_holder:
                     wo_kw = {"output_weight": ph_wo_holder[0]}
-                if steering is not None:
+                if has_attn:
                     att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
@@ -8231,7 +8253,7 @@ class PreparedLayer:
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
-                if steering is not None:
+                if has_attn:
                     att_b = steer_attention(att_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
                 next_mix_b = torch.empty_like(attn_mix_b)
                 res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
@@ -8749,7 +8771,7 @@ class PreparedLayer:
                     )
                 if l0_decouple_h2d_wob:
                     _kick_src_b(wo_kw["output_weight"].wo_b.values if "output_weight" in wo_kw else att_a)
-                if steering is not None:
+                if has_attn:
                     att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
@@ -8819,7 +8841,7 @@ class PreparedLayer:
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
-                if steering is not None:
+                if has_attn:
                     att_b = steer_attention(att_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
                 next_mix_b = torch.empty_like(attn_mix_b)
                 res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
@@ -8921,7 +8943,7 @@ class PreparedLayer:
                     self.attention.commit(metadata.lengths, records, metadata)
                 att_a = self.cr_att_0.finish(p_att_a, out_b)
             p_att_b = _start_concurrent(self.cr_att_1, out_b, dependencies=(att_a,), copy_input=False)
-            if steering is not None:
+            if has_attn:
                 att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
             next_mix_a = torch.empty_like(attn_mix_a)
             res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
@@ -8930,7 +8952,7 @@ class PreparedLayer:
             ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
             att_b = self.cr_att_1.finish(p_att_b, _ffn_shard_dep(ffn_a_sh))
             p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=att_b)
-            if steering is not None:
+            if has_attn:
                 att_b = steer_attention(att_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
             next_mix_b = torch.empty_like(attn_mix_b)
             res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
@@ -9559,6 +9581,8 @@ class PreparedLayer:
             if weight_handoff is not None:
                 weight_handoff.append(next_attn_weights)
         if self.defer_mlp_b and self.post is not None:
+            if has_fold:
+                raise ValueError("fold-steered row-shard DMA layer requires defer_mlp_b=False")
             if self.defer_post_a_to_engram and self.fused_post_engram_halfa and engram_project is None:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
@@ -9575,10 +9599,14 @@ class PreparedLayer:
                 incoming = (out_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
         elif self.defer_mlp_b:
+            if has_fold:
+                raise ValueError("fold-steered row-shard DMA layer requires defer_mlp_b=False")
             incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
             next_mix = (next_mix_a, next_mix_b)
         elif self.post is not None:
             out_a = self.post(mlp_a, res_a, post_a, comb_a)
+            if has_fold:
+                out_a = steer_hc_fold(out_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
             finish_dep = out_a
             if engram_project is not None:
                 consumer_engram, engram_state = engram_project
@@ -9592,9 +9620,13 @@ class PreparedLayer:
                 finish_dep = projected
             mlp_b = _finish_mlp_b_any(p_mlp_b, finish_dep)
             out_b = self.post(mlp_b, res_b, post_b, comb_b)
+            if has_fold:
+                out_b = steer_hc_fold(out_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
             incoming = (out_a, out_b)
             next_mix = (next_mix_a, next_mix_b)
         else:
+            if has_fold:
+                raise ValueError("fold-steered row-shard DMA layer requires materialized post fold (defer_post=False)")
             mlp_b = _finish_mlp_b_any(p_mlp_b, res_a)
             incoming = (mlp_a, res_a, post_a, comb_a, mlp_b, res_b, post_b, comb_b)
             next_mix = (next_mix_a, next_mix_b)
@@ -9694,6 +9726,7 @@ class PreparedLayer:
                 engram_gathered=engram_gathered,
                 ffn_engram_overlaps=ffn_engram_overlaps,
                 shard_inputs=shard_inputs,
+                token_scale=token_scale,
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
@@ -9745,6 +9778,9 @@ class PreparedLayer:
             else:
                 incoming = (self.engram(incoming[0], metadata, **blk0_kw),)
         steering = getattr(self, "steering", None)
+        has_attn = bool(steering is not None and steering.has_attention)
+        has_shared = bool(steering is not None and steering.has_shared)
+        has_fold = bool(steering is not None and steering.has_fold)
         if token_scale is None:
             token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
@@ -10113,7 +10149,7 @@ class PreparedLayer:
                 copy_input=self.pipelined_attn is None,
                 anchors=(att_a,),
             )
-            if steering is not None:
+            if has_attn:
                 att_a = steer_attention(att_a, steering, token_scale[:h])
             next_mix_a = torch.empty_like(attn_mix_a)
             res_a, post_a, comb_a, norm_a = self.ffn_hc(att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -10140,11 +10176,11 @@ class PreparedLayer:
                 image_mask=mask_a,
                 **expert_kwargs_a,
             )
-            if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
+            if not has_shared and h_pad == h and getattr(self.shared, "supports_residual", False):
                 partial_a = self.shared(norm_a, residual=routed_a)
             else:
                 shared_a = self.shared(norm_a)
-                if steering is not None:
+                if has_shared:
                     shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
                 partial_a = _add_and_pad_rows(routed_a, shared_a, h_pad)
             att_b_raw = self.cr_att_1.finish(p_att_b, partial_a)
@@ -10152,7 +10188,7 @@ class PreparedLayer:
             p_mlp_a = _start_concurrent(
                 self.cr_mlp_0, partial_a, dependencies=(att_b_raw,), copy_input=False, anchors=(att_b,)
             )
-            if steering is not None:
+            if has_attn:
                 att_b = steer_attention(att_b, steering, token_scale[h:])
             next_mix_b = torch.empty_like(attn_mix_b)
             res_b, post_b, comb_b, norm_b = self.ffn_hc(att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
@@ -10177,11 +10213,11 @@ class PreparedLayer:
                 image_mask=mask_b,
                 **expert_kwargs_a,
             )
-            if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
+            if not has_shared and h_pad == h and getattr(self.shared, "supports_residual", False):
                 partial_b = self.shared(norm_b, residual=routed_b)
             else:
                 shared_b = self.shared(norm_b)
-                if steering is not None:
+                if has_shared:
                     shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
                 partial_b = _add_and_pad_rows(routed_b, shared_b, h_pad)
             mlp_a_raw = self.cr_mlp_0.finish(p_mlp_a, partial_b)
@@ -10191,10 +10227,14 @@ class PreparedLayer:
                 self.cr_mlp_1, partial_b, dependencies=(mlp_a_raw,), copy_input=False, anchors=mlp1_anchors
             )
             if self.defer_mlp_b:
+                if has_fold:
+                    raise ValueError("fold-steered pipelined layer requires defer_mlp_b=False")
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
             elif self.post is not None:
                 out_a = self.post(mlp_a, res_a, post_a, comb_a)
+                if has_fold:
+                    out_a = steer_hc_fold(out_a, steering, token_scale[:h])
                 finish_dep = out_a
                 if engram_project is not None:
                     consumer_engram, engram_state = engram_project
@@ -10204,8 +10244,12 @@ class PreparedLayer:
                 next_mix = torch.cat((next_mix_a, next_mix_b), dim=0)
                 mlp_b = _unpad_rows(self.cr_mlp_1.finish(p_mlp_b, finish_dep), h)
                 out_b = self.post(mlp_b, res_b, post_b, comb_b)
+                if has_fold:
+                    out_b = steer_hc_fold(out_b, steering, token_scale[h:])
                 incoming = (torch.cat((out_a, out_b), dim=0),)
             else:
+                if has_fold:
+                    raise ValueError("fold-steered pipelined layer requires materialized post fold (defer_post=False)")
                 res_full = torch.cat((res_a, res_b), dim=0)
                 post_full = torch.cat((post_a, post_b), dim=0)
                 comb_full = torch.cat((comb_a, comb_b), dim=0)
@@ -10232,7 +10276,7 @@ class PreparedLayer:
         if split_mhc and getattr(self, "ffn_fused_mhc", None) is not None:
             if pending_attn_hc is None:
                 pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
-            if steering is not None:
+            if has_attn:
                 attended = steer_attention(attended, steering, token_scale)
             post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attended)
             residual, normalized, prequant_v, prequant_s = self.ffn_fused_mhc(
@@ -10255,7 +10299,7 @@ class PreparedLayer:
             attention_output = _unpad_rows(attention_output, tokens)
             if split_mhc:
                 post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attention_output)
-            if steering is not None:
+            if has_attn:
                 attention_output = steer_attention(attention_output, steering, token_scale)
             if split_mhc:
                 residual, normalized, prequant_v, prequant_s = self.ffn_hc.post_y_norm(
@@ -10346,8 +10390,10 @@ class PreparedLayer:
             p_eng_handoff.append(joined_blk0)
             packed_blk0_dep = p_eng_b0.proj_block_dep(joined_blk0)
         if pending_ffn_hc is not None:
+            if has_fold:
+                raise ValueError("fold-steered decoder layer requires materialized post fold (defer_mlp_reduce=False)")
             shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
-            if steering is not None:
+            if has_shared:
                 shared = steer_shared_expert(shared, steering, token_scale)
             post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
             incoming = (routed, shared, residual, post, comb)
@@ -10356,7 +10402,7 @@ class PreparedLayer:
             return incoming, next_mix, records, selection, observations
         fuse_shared_residual = (
             self.concurrent_shared is None
-            and steering is None
+            and not has_shared
             and not getattr(self.mlp_reduce, "fused_addend", False)
             and full_pad == tokens
             and getattr(self.shared, "supports_residual", False)
@@ -10380,7 +10426,7 @@ class PreparedLayer:
                 )
         else:
             shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
-            if steering is not None:
+            if has_shared:
                 shared = steer_shared_expert(shared, steering, token_scale)
             mlp_deps = (packed_blk0_dep,) if packed_blk0_dep is not None else ()
             if split_mhc:
@@ -10405,7 +10451,15 @@ class PreparedLayer:
                 )
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
-        incoming = (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
+        if self.post is not None:
+            folded = self.post(output, residual, post, comb)
+            if has_fold:
+                folded = steer_hc_fold(folded, steering, token_scale)
+            incoming = (folded,)
+        else:
+            if has_fold:
+                raise ValueError("fold-steered decoder layer requires materialized post fold (defer_post=False)")
+            incoming = (output, residual, post, comb)
         observations = {"attention." + key: value for key, value in observations.items()}
         observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
         return incoming, next_mix, records, selection, observations
@@ -11183,10 +11237,13 @@ class PreparedDecoder:
                             if key not in ("compressor", "index_k", "index_norm")
                         },
                     )
+            layer_steering = None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index)
+            has_fold_steering = bool(layer_steering is not None and layer_steering.has_fold)
             defer = (
                 index + 1 < len(weights.layers)
                 and weights.layers[index + 1].engram is None
                 and (defer_aux_mhc or index + 1 not in self.aux_layers)
+                and not has_fold_steering
             )
             pipelined_ffn = layer_pipelined[index] and boundary is None
             layer_row_shard_dma = self.row_shard_dma and index < decoder_start and pipelined_ffn
@@ -11204,6 +11261,7 @@ class PreparedDecoder:
             if (
                 layer_row_shard_dma
                 and not defer
+                and not has_fold_steering
                 and index + 1 < len(active_layers)
                 and weights.layers[index + 1].engram is not None
                 and (
@@ -11388,7 +11446,7 @@ class PreparedDecoder:
                 dfly_target_layer=index if self.dfly2_indices else None,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
-                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
+                steering=layer_steering,
                 policy=self.policy,
                 engram_gather_runtime=(
                     engram_gather_runtime

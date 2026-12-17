@@ -1745,3 +1745,665 @@ def test_qwen38_staged_compilation_disabled_when_steering_active() -> None:
     malformed.state = SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object())
     with pytest.raises(AttributeError):
         _decoder_can_stage(malformed)
+
+
+def _write_glp_gguf(
+    path: Path,
+    directions: dict[int, torch.Tensor],
+    *,
+    meta_overrides: dict[str, object] | None = None,
+    extra_tensors: dict[str, tuple[int, tuple[int, ...], bytes]] | None = None,
+    gguf_version: int = 3,
+    alignment: int = 32,
+) -> Path:
+    """Build a GGUF v3 GLP control-vector file for fail-closed loader tests."""
+    import hashlib
+    import struct
+
+    def _pack_str(text: str) -> bytes:
+        encoded = text.encode("utf-8")
+        return struct.pack("<Q", len(encoded)) + encoded
+
+    def _pack_kv(key: str, value: object) -> bytes:
+        if isinstance(value, str):
+            return _pack_str(key) + struct.pack("<I", 8) + _pack_str(value)
+        if isinstance(value, bool):
+            return _pack_str(key) + struct.pack("<I?", 7, value)
+        if isinstance(value, int):
+            return _pack_str(key) + struct.pack("<II", 4, value)
+        if isinstance(value, float):
+            return _pack_str(key) + struct.pack("<If", 6, value)
+        if isinstance(value, (list, tuple)):
+            if all(isinstance(v, str) for v in value):
+                body = b"".join(_pack_str(v) for v in value)
+                return _pack_str(key) + struct.pack("<IIQ", 9, 8, len(value)) + body
+            body = struct.pack(f"<{len(value)}i", *value)
+            return _pack_str(key) + struct.pack("<IIQ", 9, 5, len(value)) + body
+        raise TypeError(f"unsupported test GGUF metadata type: {type(value)}")
+
+    raw_blobs: dict[int, bytes] = {
+        layer: vec.detach().cpu().to(torch.float32).contiguous().numpy().tobytes()
+        for layer, vec in sorted(directions.items())
+    }
+    hasher = hashlib.sha256()
+    for layer in sorted(raw_blobs):
+        hasher.update(raw_blobs[layer])
+
+    meta: dict[str, object] = {
+        "general.architecture": "controlvector",
+        "general.alignment": alignment,
+        "controlvector.model_hint": "deepseek_v41",
+        "glp.mode": "project",
+        "glp.spec_version": 3,
+        "glp.hook_point": "hc_fold_pre_engram",
+        "glp.alpha_default": 1.0,
+        "glp.rank": 1,
+        "glp.layer_ids_zero_based": ",".join(str(layer) for layer in sorted(raw_blobs)),
+        "glp.content_sha256": hasher.hexdigest(),
+    }
+    if meta_overrides:
+        for k, v in meta_overrides.items():
+            if v is None:
+                meta.pop(k, None)
+            else:
+                meta[k] = v
+
+    tensor_entries: list[tuple[str, int, tuple[int, ...], bytes]] = [
+        (f"direction.{layer}", 0, (int(directions[layer].numel()),), raw_blobs[layer])
+        for layer in sorted(raw_blobs)
+    ]
+    if extra_tensors:
+        for name, (ggml_dtype, dims, blob) in extra_tensors.items():
+            tensor_entries.append((name, ggml_dtype, dims, blob))
+
+    header = bytearray(b"GGUF")
+    header += struct.pack("<IQQ", gguf_version, len(tensor_entries), len(meta))
+    for k, v in meta.items():
+        header += _pack_kv(k, v)
+
+    data_chunks = bytearray()
+    for name, ggml_dtype, dims, blob in tensor_entries:
+        pad = (-len(data_chunks)) % alignment
+        if pad:
+            data_chunks += b"\x00" * pad
+        rel_offset = len(data_chunks)
+        header += _pack_str(name)
+        header += struct.pack("<I", len(dims))
+        header += struct.pack(f"<{len(dims)}Q", *dims)
+        header += struct.pack("<IQ", ggml_dtype, rel_offset)
+        data_chunks += blob
+
+    header_pad = (-len(header)) % alignment
+    if header_pad:
+        header += b"\x00" * header_pad
+    path.write_bytes(bytes(header) + bytes(data_chunks))
+    return path
+
+
+def _unit_vec(hidden: int, seed: int) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    v = torch.randn((hidden,), generator=g, dtype=torch.float32)
+    return v / v.norm()
+
+
+def test_deepseek41_glp_v3_gguf_validation_gates_and_layer_mapping(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """GLP v3 GGUF loader enforces all conformance gates and maps fold + companion o_proj sites."""
+    from hyperflare_recipes.recipes.deepseek41.steering import (
+        GLP_SCALE_MAXIMUM,
+        GLP_V3_FORMAT,
+        SteeringSidecar as DeepSeekSteeringSidecar,
+    )
+    from ignition.preparation.rebuild_manifest import declare_weights, weight_payload_declaration
+
+    hidden = 16
+    dirs = {layer: _unit_vec(hidden, 100 + layer) for layer in range(1, 31)}
+    good_path = _write_glp_gguf(tmp_path / "glp-l1-30.gguf", dirs)
+    sidecar = DeepSeekSteeringSidecar.load(good_path, torch.device("cpu"), hidden_size=hidden, layer_count=40)
+
+    assert sidecar.format == GLP_V3_FORMAT
+    assert sidecar.scale_maximum == pytest.approx(GLP_SCALE_MAXIMUM)
+    assert set(sidecar.layers) == set(range(0, 31))
+
+    # Layer 0: companion attention writer for direction.1 only.
+    l0 = sidecar.layers[0]
+    assert l0.has_attention and not l0.has_shared and not l0.has_fold
+    assert l0.attention_gain_delta is None
+    assert torch.allclose(l0.direction, dirs[1])
+    assert l0.alpha_tensor.item() == pytest.approx(1.0)
+
+    # Interior layers 1..29: companion attention writer for k+1 AND fold steering for k.
+    for k in (1, 14, 29):
+        lk = sidecar.layers[k]
+        assert lk.has_attention and not lk.has_shared and lk.has_fold
+        assert lk.attention_gain_delta is None
+        assert torch.allclose(lk.direction, dirs[k + 1])
+        assert torch.allclose(lk.fold_direction, dirs[k])
+
+    # Layer 30: fold steering for direction.30 only (no direction.31 companion).
+    l30 = sidecar.layers[30]
+    assert not l30.has_attention and not l30.has_shared and l30.has_fold
+    assert l30.direction is None and l30.alpha_tensor is None
+    assert torch.allclose(l30.fold_direction, dirs[30])
+
+    # Layers 31..39 remain unsteered.
+    for k in range(31, 40):
+        assert k not in sidecar.layers
+
+    # Persistent weight manifest handles optional None fields on LayerSteering.
+    from dataclasses import dataclass as _dataclass
+
+    @_dataclass
+    class _WeightsStub:
+        steering: DeepSeekSteeringSidecar
+        layers: tuple = ()
+
+    manifest = declare_weights(_WeightsStub(steering=sidecar), components=("steering",))
+    payload = weight_payload_declaration(manifest)
+    view_names = {entry["name"] for entry in payload["views"]}
+    # Layer 0 has attn only (2 tensors), L1..L29 have attn+fold (29 * 4 = 116), L30 has fold only (2) -> 120 tensors.
+    assert len(view_names) == 120
+    assert "weights.steering.layers[0].direction" in view_names
+    assert "weights.steering.layers[0].fold_direction" not in view_names
+    assert "weights.steering.layers[1].fold_direction" in view_names
+    assert "weights.steering.layers[30].fold_direction" in view_names
+    assert "weights.steering.layers[30].direction" not in view_names
+
+    # Optional glp.alpha_default, glp.dir_scales, and glp.layer_scales combine cleanly.
+    scaled_path = _write_glp_gguf(
+        tmp_path / "glp-scaled.gguf",
+        {1: dirs[1], 2: dirs[2], 3: dirs[3]},
+        meta_overrides={
+            "glp.alpha_default": 1.5,
+            "glp.dir_scales": "0.5",
+            "glp.layer_scales": "1:2.0,2:0.0,3:0.5",
+            "glp.derived_at": "post_layer",
+        },
+    )
+    with caplog.at_level("WARNING"):
+        scaled = DeepSeekSteeringSidecar.load(scaled_path, torch.device("cpu"), hidden_size=hidden, layer_count=40)
+    assert "transferred GLP vector" in caplog.text
+    assert set(scaled.layers) == {0, 1, 2, 3}
+    assert scaled.layers[0].alpha_tensor.item() == pytest.approx(1.5 * 0.5 * 2.0)
+    assert scaled.layers[1].fold_alpha_tensor.item() == pytest.approx(1.5 * 0.5 * 2.0)
+    assert not scaled.layers[1].has_attention  # layer 2 scaled to 0.0 -> companion absent
+    assert not scaled.layers[2].has_fold
+    assert scaled.layers[2].has_attention
+    assert scaled.layers[2].alpha_tensor.item() == pytest.approx(1.5 * 0.5 * 0.5)
+    assert scaled.layers[3].fold_alpha_tensor.item() == pytest.approx(1.5 * 0.5 * 0.5)
+
+    # Fail-closed conformance gates.
+    bad_magic = tmp_path / "bad-magic.gguf"
+    bad_magic.write_bytes(b"NOPE" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="bad magic"):
+        DeepSeekSteeringSidecar.load(bad_magic, torch.device("cpu"), hidden_size=hidden, layer_count=40)
+
+    small_dirs = {1: dirs[1], 2: dirs[2]}
+    reject_cases = [
+        ("v2.gguf", small_dirs, {"gguf_version": 2}, "GGUF version"),
+        ("no-mode.gguf", small_dirs, {"meta_overrides": {"glp.mode": None}}, "glp.mode"),
+        ("add-mode.gguf", small_dirs, {"meta_overrides": {"glp.mode": "add"}}, "glp.mode"),
+        ("spec-v2.gguf", small_dirs, {"meta_overrides": {"glp.spec_version": 2}}, "glp.spec_version"),
+        ("spec-v4.gguf", small_dirs, {"meta_overrides": {"glp.spec_version": 4}}, "glp.spec_version"),
+        ("bad-hook.gguf", small_dirs, {"meta_overrides": {"glp.hook_point": "post_layer"}}, "glp.hook_point"),
+        ("clamp.gguf", small_dirs, {"meta_overrides": {"glp.clamp": "zero"}}, "glp.clamp"),
+        ("stream.gguf", small_dirs, {"meta_overrides": {"glp.stream_convention": "sum"}}, "glp.stream_convention"),
+        ("v4-bias.gguf", small_dirs, {"meta_overrides": {"glp.layer_biases": "1:0.1"}}, "glp.layer_biases"),
+        ("rank2.gguf", small_dirs, {"meta_overrides": {"glp.rank": 2}}, "glp.rank"),
+        ("wrong-hint.gguf", small_dirs, {"meta_overrides": {"controlvector.model_hint": "deepseek_v42"}}, "model_hint"),
+        ("bad-ids.gguf", small_dirs, {"meta_overrides": {"glp.layer_ids_zero_based": "1,3"}}, "layer_ids_zero_based"),
+        ("bad-sha.gguf", small_dirs, {"meta_overrides": {"glp.content_sha256": "0" * 64}}, "content_sha256"),
+        ("zero-alpha.gguf", small_dirs, {"meta_overrides": {"glp.alpha_default": 0.0}}, "alpha_default"),
+        ("dir0.gguf", {0: dirs[1], 1: dirs[2]}, {}, "direction.0"),
+        ("oob.gguf", {40: dirs[1]}, {}, "outside the 40-layer"),
+        ("bad-norm.gguf", {1: dirs[1] * 0.9}, {}, "refusing to renormalize"),
+        ("nan-dir.gguf", {1: torch.full((hidden,), float("nan"))}, {}, "finite and unit-norm"),
+        ("wrong-width.gguf", {1: _unit_vec(hidden + 4, 9)}, {}, "expected"),
+        (
+            "probe.gguf",
+            small_dirs,
+            {"extra_tensors": {"probe.1": (0, (hidden,), dirs[1].numpy().tobytes())}},
+            "probe.1",
+        ),
+        (
+            "rank-key.gguf",
+            small_dirs,
+            {"extra_tensors": {"direction.1.0": (0, (hidden,), dirs[1].numpy().tobytes())}},
+            "direction.1.0",
+        ),
+        (
+            "f16.gguf",
+            {},
+            {"extra_tensors": {"direction.1": (1, (hidden,), b"\x00" * (hidden * 2))}},
+            "must be F32",
+        ),
+    ]
+    for fname, case_dirs, kwargs, match in reject_cases:
+        bad_file = _write_glp_gguf(tmp_path / fname, case_dirs, **kwargs)
+        with pytest.raises(ValueError, match=match):
+            DeepSeekSteeringSidecar.load(bad_file, torch.device("cpu"), hidden_size=hidden, layer_count=40)
+
+
+def test_project_hc_mean_steering_math_and_zero_scale_bit_preservation() -> None:
+    """project_hc_mean_steering shifts the 4-copy mean along d, preserves copy diffs, and keeps zero rows bit-exact."""
+    from hyperflare_recipes.components.steering import project_hc_mean_steering
+
+    hidden = 32
+    d = _unit_vec(hidden, 42)
+    g = torch.Generator().manual_seed(99)
+    folded = torch.randn((5, 4, hidden), generator=g, dtype=torch.bfloat16)
+    folded[0] = torch.tensor(-0.0, dtype=torch.bfloat16)
+    folded[1, 2, 3] = torch.tensor(0x7FC1, dtype=torch.uint16).view(torch.bfloat16)
+    scales = torch.tensor([[0.0], [-0.0], [0.5], [1.0], [2.5]], dtype=torch.float32)
+
+    out = project_hc_mean_steering(folded, d, 1.25, scales, inplace=False)
+    # Disabled rows keep exact bit patterns (signed zero and NaN payload).
+    assert torch.equal(out[0].view(torch.uint16), folded[0].view(torch.uint16))
+    assert torch.equal(out[1].view(torch.uint16), folded[1].view(torch.uint16))
+
+    # Active rows match exact 4-copy mean projection broadcast across copies.
+    for row in (2, 3, 4):
+        x_f = folded[row].float()
+        h = x_f.mean(dim=0)
+        eff_alpha = float(scales[row, 0].item()) * 1.25
+        expected = (x_f - eff_alpha * torch.dot(h, d) * d).to(torch.bfloat16)
+        assert torch.equal(out[row].view(torch.uint16), expected.view(torch.uint16))
+        # Inter-copy differences are invariant up to BF16 rounding of the common shift.
+        orig_diff = x_f[3] - x_f[0]
+        new_diff = out[row, 3].float() - out[row, 0].float()
+        assert torch.allclose(new_diff, orig_diff, atol=3e-2, rtol=2e-2)
+
+    # In-place matches out-of-place bit-for-bit.
+    folded_ip = folded.clone()
+    out_ip = project_hc_mean_steering(folded_ip, d, torch.tensor([1.25], dtype=torch.float32), scales, inplace=True)
+    assert out_ip is folded_ip
+    assert torch.equal(out_ip.view(torch.uint16), out.view(torch.uint16))
+
+
+@pytest.mark.parametrize("arch", [120, 121])
+def test_triton_hc_mean_steering_sm120_sm121_offline_compile(arch: int) -> None:
+    """Compile sm_120 and sm_121 (DGX Spark GB10) Triton HC-mean steering kernels offline."""
+    triton = pytest.importorskip("triton")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from hyperflare_recipes.components.steering import _project_hc_mean_steering_kernel
+
+    target = GPUTarget("cuda", arch, 32)
+    base_sig = {
+        "InPtr": "*bf16",
+        "OutPtr": "*bf16",
+        "DirPtr": "*fp32",
+        "ScalePtr": "*fp32",
+        "StrengthPtr": "*fp32",
+        "strength": "fp64",
+        "in_row_stride": "i32",
+        "in_copy_stride": "i32",
+        "out_row_stride": "i32",
+        "out_copy_stride": "i32",
+        "scale_row_stride": "i32",
+    }
+    for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
+        for tensor_strength in (True, False):
+            sig = base_sig | {"InPtr": in_ptr, "OutPtr": out_ptr}
+            constexprs = {
+                "COPIES": 4,
+                "HIDDEN": 5120,
+                "STRENGTH_IS_TENSOR": tensor_strength,
+                "BLOCK_D": 1024,
+            }
+            if in_ptr == "constexpr":
+                constexprs["InPtr"] = None
+            src = ASTSource(fn=_project_hc_mean_steering_kernel, signature=sig, constexprs=constexprs)
+            compiled = triton.compile(src, target=target, options={"num_warps": 8})
+            assert compiled.asm.get("ptx")
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton HC-mean parity check")
+def test_triton_hc_mean_steering_cuda_matches_torch_reference(
+    monkeypatch: pytest.MonkeyPatch, inplace: bool,
+) -> None:
+    """CUDA Triton HC-mean kernel matches the PyTorch reference across strided [T,4,5120] tensors and scales."""
+    import hyperflare_recipes.components.steering as st_mod
+
+    ref_fn = st_mod._project_hc_mean_steering_torch
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(2026)
+
+    def _forbid_fallback(*args, **kwargs):
+        raise AssertionError("CUDA BF16 HC-mean Triton test unexpectedly fell back to PyTorch reference")
+
+    hidden = 5120
+    backing = torch.randn((24, 4, hidden), generator=g, device=dev, dtype=torch.bfloat16)
+    x = backing[::2]
+    x[0] = torch.tensor(-0.0, device=dev, dtype=torch.bfloat16)
+    x[1, 3, 7] = torch.tensor(0x7FC1, device=dev, dtype=torch.uint16).view(torch.bfloat16)
+    d = torch.randn((hidden,), generator=g, device=dev, dtype=torch.float32)
+    d = (d / d.norm()).contiguous()
+    scales = torch.tensor(
+        [[0.0], [-0.0], [0.25], [1.0], [2.5], [4.0]] + [[float(i % 4)] for i in range(6)],
+        device=dev,
+        dtype=torch.float32,
+    )
+    for strength in (1.0, torch.tensor([1.35], device=dev, dtype=torch.float32)):
+        x_in = x.clone()
+        out_torch = ref_fn(x_in.clone(), d, strength, scales, inplace=False)
+        with monkeypatch.context() as mp:
+            mp.setattr(st_mod, "_project_hc_mean_steering_torch", _forbid_fallback)
+            out_triton = st_mod.project_hc_mean_steering(x_in, d, strength, scales, inplace=inplace)
+        if inplace:
+            assert out_triton is x_in
+        assert torch.equal(out_triton[:2].view(torch.uint16), x[:2].view(torch.uint16))
+        max_err = (out_triton[2:].float() - out_torch[2:].float()).abs().max().item()
+        assert max_err <= 2e-2
+
+
+def test_deepseek41_glp_v3_multilayer_fold_pre_engram_and_companion_o_proj(tmp_path: Path) -> None:
+    """DeepSeek V4.1 GLP v3 steers companion o_proj (k->k+1) and post-FFN fold strictly before next-layer Engram."""
+    from hyperflare_recipes.recipes.deepseek41.contract import prepare as prepare_deepseek_contract
+    from hyperflare_recipes.recipes.deepseek41.staged import _layer_steering_sig
+    from hyperflare_recipes.recipes.deepseek41.steering import (
+        LayerSteering as DeepSeekLayerSteering,
+        SteeringSidecar as DeepSeekSteeringSidecar,
+        steer_attention as ds_steer_attention,
+        steer_hc_fold as ds_steer_hc_fold,
+    )
+    from ignition.preparation import runtime_core_pb2 as p
+
+    hidden = 16
+    tokens = 4
+    d1 = _unit_vec(hidden, 501)
+    d2 = _unit_vec(hidden, 502)
+    gguf_path = _write_glp_gguf(tmp_path / "glp-l1-2.gguf", {1: d1, 2: d2})
+    sidecar = DeepSeekSteeringSidecar.load(gguf_path, torch.device("cpu"), hidden_size=hidden, layer_count=4)
+
+    # Staged structural signatures separate attn-only, attn+fold, fold-only, and unsteered layers.
+    sigs = [_layer_steering_sig(sidecar.layers.get(idx)) for idx in range(4)]
+    assert sigs == [
+        (True, False, False, False),   # L0: companion o_proj only
+        (True, False, False, True),    # L1: companion o_proj + fold
+        (False, False, False, True),   # L2: fold only
+        (False, False, False, False),  # L3: unsteered
+    ]
+
+    # Contract widens steering_scale to [0.0, 4.0] for GLP v3 while keeping [0.0, 1.0] default.
+    pool = SimpleNamespace(
+        pages={"layer0.kv": torch.zeros((4, 16), dtype=torch.uint8)},
+        geometry=SimpleNamespace(layers={0: SimpleNamespace(ratio=1)}),
+        layout=SimpleNamespace(row_bytes=64, region=lambda _name: SimpleNamespace(offset=0, nbytes=4)),
+    )
+    signatures, buffers = _build_deepseek_bootstrap_signatures(steering=True)
+    glp_contract = prepare_deepseek_contract(
+        signatures, buffers, pool, page_tokens=128, draft_lag=None,
+        steering=True, steering_scale_maximum=sidecar.scale_maximum,
+    )
+    assert glp_contract["core_parameters"] == [
+        {"name": "steering_scale", "default_value": 0.0, "range": {"min": 0.0, "max": 4.0}}
+    ]
+    by_kind_glp = {signatures[g["graph"]].kind: g for g in glp_contract["graphs"]}
+    sb = [b for b in by_kind_glp["decode"]["inputs"] if b["buffer"] == "steering_scales"]
+    assert len(sb) == 1 and sb[0]["source"] == p.CORE_PARAMETER and sb[0]["parameter"] == "steering_scale"
+
+    # Multi-layer forward: L0 -> L1 -> L2 (with Engram on L2 observing L1's post-fold-steered output).
+    g = torch.Generator().manual_seed(314)
+    scales = torch.tensor([[0.0], [-0.0], [1.0], [2.5]], dtype=torch.float32)
+    meta = SimpleNamespace(steering_scale=scales, token_ids=torch.zeros((tokens,), dtype=torch.int64))
+    engram_seen: list[torch.Tensor] = []
+    shared_saw_residual: list[bool] = []
+
+    def _make_layer(idx: int, steering: DeepSeekLayerSteering | None, *, with_engram: bool = False):
+        raw_att = torch.randn((tokens, hidden), generator=g, dtype=torch.bfloat16)
+        raw_routed = torch.randn((tokens, hidden), generator=g, dtype=torch.bfloat16)
+        raw_shared = torch.randn((tokens, hidden), generator=g, dtype=torch.bfloat16)
+        attn_seen: list[torch.Tensor] = []
+
+        class _Shared:
+            supports_residual = True
+
+            def __call__(self, _norm, residual=None):
+                shared_saw_residual.append(residual is not None)
+                return raw_shared if residual is None else (residual + raw_shared)
+
+        class _Engram:
+            def __call__(self, folded, _meta):
+                engram_seen.append(folded.clone())
+                return folded + 0.125
+
+        def _attn_hc(folded, *, pre_mix, pre_out):
+            pre_out.copy_(pre_mix)
+            return folded, torch.ones((tokens, 4), dtype=torch.bfloat16), torch.ones((tokens, 4, 4), dtype=torch.bfloat16), folded.mean(dim=1)
+
+        def _ffn_hc(att_out, res, post, comb, *, pre_mix, pre_out):
+            attn_seen.append(att_out.clone())
+            pre_out.copy_(pre_mix)
+            return res + att_out.unsqueeze(1), post, comb, att_out
+
+        def _post(mlp_out, res, _post, _comb):
+            return res + mlp_out.unsqueeze(1)
+
+        layer = DeepSeekPreparedLayer.__new__(DeepSeekPreparedLayer)
+        layer.steering = steering
+        layer.engram = _Engram() if with_engram else None
+        layer.attention_hc = _attn_hc
+        layer.attention = lambda _norm, _m, _sel, indices=None, window_cache=None: (raw_att, (None, None), None)
+        layer.attention_reduce = lambda x, **kw: x
+        layer.ffn_hc = _ffn_hc
+        layer.has_image_mask = False
+        layer.has_valid_tokens = False
+        layer.router_projection = lambda norm: norm
+        layer.router = lambda logits, **kw: SimpleNamespace(
+            ids=torch.zeros((tokens, 1), dtype=torch.int32),
+            weights=torch.ones((tokens, 1), dtype=torch.float32),
+            selected_logits=None,
+        )
+        layer.concurrent_shared = None
+        layer.experts = lambda *a, **kw: raw_routed
+        layer.shared = _Shared()
+        layer.mlp_reduce = lambda x, **kw: x
+        layer.post = _post
+        return layer, raw_att, raw_routed, raw_shared, attn_seen
+
+    l0, att0, r0, s0, seen0 = _make_layer(0, sidecar.layers[0])
+    l1, att1, r1, s1, seen1 = _make_layer(1, sidecar.layers[1])
+    l2, att2, r2, s2, seen2 = _make_layer(2, sidecar.layers[2], with_engram=True)
+
+    x0 = torch.randn((tokens, 4, hidden), generator=g, dtype=torch.bfloat16)
+    x0[0] = torch.tensor(-0.0, dtype=torch.bfloat16)
+    x0[1, 1, 2] = torch.tensor(0x7FC1, dtype=torch.uint16).view(torch.bfloat16)
+    mix = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+
+    inc1, mix1, _, _ = DeepSeekPreparedLayer.__call__(l0, (x0,), mix, meta, None, None)
+    inc2, mix2, _, _ = DeepSeekPreparedLayer.__call__(l1, inc1, mix1, meta, None, None)
+    inc3, _, _, _ = DeepSeekPreparedLayer.__call__(l2, inc2, mix2, meta, None, None)
+
+    # All three GLP layers leave shared-expert steering disabled so supports_residual stays active.
+    assert shared_saw_residual == [True, True, True]
+
+    # Check exact companion o_proj sites: L0 uses d1, L1 uses d2, L2 is unsteered.
+    expected_att0 = ds_steer_attention(att0, sidecar.layers[0], scales)
+    expected_att1 = ds_steer_attention(att1, sidecar.layers[1], scales)
+    assert torch.equal(seen0[0].view(torch.uint16), expected_att0.view(torch.uint16))
+    assert torch.equal(seen1[0].view(torch.uint16), expected_att1.view(torch.uint16))
+    assert torch.equal(seen2[0].view(torch.uint16), att2.view(torch.uint16))
+
+    # Check exact fold sites: L0 is NOT fold-steered; L1 fold is steered along d1 strictly BEFORE L2 Engram;
+    # L2 fold is steered along d2.
+    expected_inc1 = x0 + expected_att0.unsqueeze(1) + (r0 + s0).unsqueeze(1)
+    assert torch.equal(inc1[0].view(torch.uint16), expected_inc1.view(torch.uint16))
+
+    expected_l1_pre_fold = expected_inc1 + expected_att1.unsqueeze(1) + (r1 + s1).unsqueeze(1)
+    expected_inc2 = ds_steer_hc_fold(expected_l1_pre_fold, sidecar.layers[1], scales)
+    assert torch.equal(inc2[0].view(torch.uint16), expected_inc2.view(torch.uint16))
+    assert len(engram_seen) == 1
+    assert torch.equal(engram_seen[0].view(torch.uint16), expected_inc2.view(torch.uint16))
+
+    expected_l2_pre_fold = (expected_inc2 + 0.125) + att2.unsqueeze(1) + (r2 + s2).unsqueeze(1)
+    expected_inc3 = ds_steer_hc_fold(expected_l2_pre_fold, sidecar.layers[2], scales)
+    assert torch.equal(inc3[0].view(torch.uint16), expected_inc3.view(torch.uint16))
+
+    # Unsteered stock parity on scale == 0.0 / -0.0 rows across the entire 3-layer chain.
+    unsteered_meta = SimpleNamespace(steering_scale=torch.zeros_like(scales), token_ids=meta.token_ids)
+    for lyr in (l0, l1, l2):
+        lyr.steering = None
+    u1, um1, _, _ = DeepSeekPreparedLayer.__call__(l0, (x0,), mix, unsteered_meta, None, None)
+    u2, um2, _, _ = DeepSeekPreparedLayer.__call__(l1, u1, um1, unsteered_meta, None, None)
+    u3, _, _, _ = DeepSeekPreparedLayer.__call__(l2, u2, um2, unsteered_meta, None, None)
+    assert torch.equal(inc3[0][:2].view(torch.uint16), u3[0][:2].view(torch.uint16))
+    assert not torch.equal(inc3[0][2:].view(torch.uint16), u3[0][2:].view(torch.uint16))
+
+    # Fail-closed guard: fold-steered layer refuses deferred post (self.post is None).
+    l1.steering = sidecar.layers[1]
+    l1.post = None
+    with pytest.raises(ValueError, match="defer_post=False"):
+        DeepSeekPreparedLayer.__call__(l1, inc1, mix1, meta, None, None)
+
+
+def test_deepseek41_glp_v3_row_shard_roce_and_dma_apply_fold_steering(tmp_path: Path) -> None:
+    """Row-sharded RoCE and DMA paths apply GLP fold steering with shard-indexed token scales and fail closed if deferred."""
+    from hyperflare_recipes.recipes.deepseek41.steering import (
+        SteeringSidecar as DeepSeekSteeringSidecar,
+        steer_attention as ds_steer_attention,
+        steer_hc_fold as ds_steer_hc_fold,
+    )
+
+    hidden = 16
+    tokens = 4
+    d1 = _unit_vec(hidden, 601)
+    d2 = _unit_vec(hidden, 602)
+    gguf_path = _write_glp_gguf(tmp_path / "glp-rs.gguf", {1: d1, 2: d2})
+    sidecar = DeepSeekSteeringSidecar.load(gguf_path, torch.device("cpu"), hidden_size=hidden, layer_count=4)
+    st1 = sidecar.layers[1]
+
+    g = torch.Generator().manual_seed(603)
+    scales = torch.tensor([[0.0], [1.0], [0.0], [2.0]], dtype=torch.float32)
+    meta = SimpleNamespace(
+        steering_scale=scales,
+        token_ids=torch.zeros((tokens,), dtype=torch.int64),
+        live_counts=torch.tensor([tokens], dtype=torch.int32),
+    )
+    shard_rows = torch.tensor([1, 3], dtype=torch.int64)
+    raw_att = torch.randn((2, hidden), generator=g, dtype=torch.bfloat16)
+    raw_mlp = torch.randn((2, hidden), generator=g, dtype=torch.bfloat16)
+    res_in = torch.randn((2, 4, hidden), generator=g, dtype=torch.bfloat16)
+    pre_mix = torch.zeros((2, 4), dtype=torch.bfloat16)
+
+    att_seen: list[torch.Tensor] = []
+    roce_layer = DeepSeekPreparedLayer.__new__(DeepSeekPreparedLayer)
+    roce_layer.steering = st1
+    roce_layer.shard_tokens = 2
+    roce_layer.shard_rows = shard_rows
+    roce_layer.shard_offset = torch.tensor([0], dtype=torch.int32)
+    roce_layer.engram = None
+    roce_layer.row_shard_attn = True
+    roce_layer.has_image_mask = False
+    roce_layer.has_valid_tokens = False
+    roce_layer.attention_hc = lambda x, pre_mix, pre_out: (x, pre_mix, pre_mix, x.mean(dim=1))
+    roce_layer.attention = lambda _norm, _m, _sel, indices=None, window_cache=None: (raw_att, (None, None), None)
+
+    def _roce_ffn_hc(att, res, post, comb, *, pre_mix, pre_out):
+        att_seen.append(att.clone())
+        return res + att.unsqueeze(1), post, comb, att
+
+    roce_layer.ffn_hc = _roce_ffn_hc
+    roce_layer._prepare_ffn_shard = lambda norm, _m, _v: (norm, norm)
+    roce_layer.ffn_vals_gather = lambda x: torch.cat([x, x], dim=0)
+    roce_layer.ffn_meta_gather = lambda x: torch.cat([x, x], dim=0)
+    roce_layer._run_ffn_gathered = lambda vals, meta_full, **kw: (raw_mlp, None)
+    roce_layer.mlp_reduce = lambda p, **kw: p
+    roce_layer.post = lambda mlp, res, _p, _c: res + mlp.unsqueeze(1)
+
+    inc_r, _, _, _ = DeepSeekPreparedLayer._run_row_shard_roce(roce_layer, (res_in,), pre_mix, meta, None, None)
+    shard_scales = torch.index_select(scales, 0, shard_rows)
+    exp_att = ds_steer_attention(raw_att, st1, shard_scales)
+    assert torch.equal(att_seen[0].view(torch.uint16), exp_att.view(torch.uint16))
+    exp_folded = ds_steer_hc_fold(res_in + exp_att.unsqueeze(1) + raw_mlp.unsqueeze(1), st1, shard_scales)
+    assert torch.equal(inc_r[0].view(torch.uint16), exp_folded.view(torch.uint16))
+
+    # Row-shard RoCE fails closed if post is deferred on a fold-steered layer.
+    roce_layer.post = None
+    with pytest.raises(ValueError, match="defer_post=False"):
+        DeepSeekPreparedLayer._run_row_shard_roce(roce_layer, (res_in,), pre_mix, meta, None, None)
+
+    # Row-shard DMA applies GLP fold steering to both halves (shard_rows_a and shard_rows_b) and refuses defer_mlp_b.
+    class _MockCR:
+        def __init__(self, out: torch.Tensor) -> None:
+            self._out = out
+
+        def start(self, x, *, dependencies=(), copy_input=False, anchors=()):
+            return SimpleNamespace(output=self._out)
+
+        def finish(self, pending, dep):
+            return pending.output
+
+    s_tok, half = 1, 2
+    rows_a = torch.tensor([1], dtype=torch.int64)
+    rows_b = torch.tensor([3], dtype=torch.int64)
+    att_a = torch.randn((s_tok, hidden), generator=g, dtype=torch.bfloat16)
+    att_b = torch.randn((s_tok, hidden), generator=g, dtype=torch.bfloat16)
+    mlp_a = torch.randn((s_tok, hidden), generator=g, dtype=torch.bfloat16)
+    mlp_b = torch.randn((s_tok, hidden), generator=g, dtype=torch.bfloat16)
+    src_a = torch.randn((s_tok, 4, hidden), generator=g, dtype=torch.bfloat16)
+    src_b = torch.randn((s_tok, 4, hidden), generator=g, dtype=torch.bfloat16)
+    dma_stub = SimpleNamespace(
+        shard_tokens=s_tok,
+        half_tokens=half,
+        steering=st1,
+        incoming_post=None,
+        engram=None,
+        has_image_mask=False,
+        shard_rows_a=rows_a,
+        shard_rows_b=rows_b,
+        shard_offset_a=torch.tensor([1], dtype=torch.int32),
+        shard_offset_b=torch.tensor([3], dtype=torch.int32),
+        ffn_packed_gather=True,
+        row_shard_attention=True,
+        pipelined_attn="full",
+        pipelined_attn_hc=False,
+        p2p_kv_gather=False,
+        defer_mlp_b=False,
+        attention_hc=lambda src, *, pre_mix=None, pre_out=None: (src, pre_mix, pre_mix, src.mean(dim=1)),
+        attention=SimpleNamespace(
+            mode="decode",
+            init_window_cache=lambda _m, _d: None,
+            run_shard_qkv_q=lambda norm, **kw: (norm, norm, None),
+            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: att_a if half_idx == 0 else att_b,
+        ),
+        cr_kv_gather_0=_MockCR(torch.zeros((half, 512), dtype=torch.bfloat16)),
+        cr_kv_gather_1=_MockCR(torch.zeros((half, 512), dtype=torch.bfloat16)),
+        ffn_hc=lambda att, res, post, comb, *, pre_mix=None, pre_out=None: (res + att.unsqueeze(1), post, comb, att),
+        _prepare_ffn_shard=lambda norm, _m, _v: norm,
+        cr_ffn_packed_0=_MockCR(torch.zeros((half, hidden), dtype=torch.bfloat16)),
+        cr_ffn_packed_1=_MockCR(torch.zeros((half, hidden), dtype=torch.bfloat16)),
+        _run_ffn_gathered=lambda vals, mf, *, token_scale=None: (torch.zeros((half, hidden), dtype=torch.bfloat16), None),
+        cr_mlp_0=_MockCR(mlp_a),
+        cr_mlp_1=_MockCR(mlp_b),
+        post=lambda mlp, res, _p, _c: res + mlp.unsqueeze(1),
+    )
+    (out_a, out_b), _, _, _ = DeepSeekPreparedLayer._run_row_shard_dma(
+        dma_stub,
+        (src_a, src_b),
+        (torch.zeros((s_tok, 4), dtype=torch.float32), torch.zeros((s_tok, 4), dtype=torch.float32)),
+        meta, None, None,
+    )
+    exp_a = ds_steer_hc_fold(
+        src_a + ds_steer_attention(att_a, st1, scales[rows_a]).unsqueeze(1) + mlp_a.unsqueeze(1),
+        st1,
+        scales[rows_a],
+    )
+    exp_b = ds_steer_hc_fold(
+        src_b + ds_steer_attention(att_b, st1, scales[rows_b]).unsqueeze(1) + mlp_b.unsqueeze(1),
+        st1,
+        scales[rows_b],
+    )
+    assert torch.equal(out_a.view(torch.uint16), exp_a.view(torch.uint16))
+    assert torch.equal(out_b.view(torch.uint16), exp_b.view(torch.uint16))
+
+    dma_stub.defer_mlp_b = True
+    with pytest.raises(ValueError, match="defer_mlp_b=False"):
+        DeepSeekPreparedLayer._run_row_shard_dma(
+            dma_stub,
+            (src_a, src_b),
+            (torch.zeros((s_tok, 4), dtype=torch.float32), torch.zeros((s_tok, 4), dtype=torch.float32)),
+            meta, None, None,
+        )

@@ -205,7 +205,7 @@ class DeepSeek41Parameters(RecipeParameters):
         value_type=str,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        help="path to a safetensors steering sidecar (core_parameters.steering_scale in [0, 1]) or a GLP v3 hc_fold_pre_engram GGUF control vector (core_parameters.steering_scale in [0, 4])",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     packed_prefill: bool = param(

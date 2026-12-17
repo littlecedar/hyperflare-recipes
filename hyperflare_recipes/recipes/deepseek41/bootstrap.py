@@ -140,7 +140,12 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     ns: dict[str, object] = {}
     steering = getattr(weights, "steering", None)
     if steering is not None:
-        ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
+        ns["steering"] = (
+            tuple(sorted(steering.layers)),
+            steering.sha256.hex(),
+            getattr(steering, "format", "safetensors-v1"),
+            float(getattr(steering, "scale_maximum", 1.0)),
+        )
     if policy is not None and policy.decode.use_cute_megakernel:
         ns["cute_megakernel"] = (
             int(policy.decode.cute_megakernel_max_rows),
@@ -3479,7 +3484,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
-            steering=has_steering)}
+            steering=has_steering,
+            steering_scale_maximum=1.0 if weights.steering is None else weights.steering.scale_maximum)}
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)

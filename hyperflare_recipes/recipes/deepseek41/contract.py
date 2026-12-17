@@ -41,7 +41,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False):
+            regions=(), steering=False, steering_scale_maximum=1.0):
     regions = list(regions)
     for name, tensor in pool.pages.items():
         layer = int(name.split(".")[0].removeprefix("layer"))
@@ -50,7 +50,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
         regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
             tokens_per_record=ratio))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
-    core_parameters = bind_steering_contract(inputs, enabled=steering)
+    core_parameters = bind_steering_contract(inputs, enabled=steering, maximum=steering_scale_maximum)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

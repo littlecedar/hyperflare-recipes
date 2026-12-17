@@ -941,6 +941,17 @@ def _cute_megakernel_sig(layer) -> tuple:
     )
 
 
+def _layer_steering_sig(steering) -> tuple[bool, bool, bool, bool]:
+    if steering is None:
+        return (False, False, False, False)
+    return (
+        bool(getattr(steering, "has_attention", getattr(steering, "direction", None) is not None)),
+        getattr(steering, "attention_gain_delta", None) is not None,
+        bool(getattr(steering, "has_shared", getattr(steering, "direction", None) is not None)),
+        bool(getattr(steering, "has_fold", getattr(steering, "fold_direction", None) is not None)),
+    )
+
+
 def _layer_structural_signature(
     layer,
     *,
@@ -1023,7 +1034,7 @@ def _layer_structural_signature(
         getattr(layer, "ffn_fused_mhc", None) is not None,
         bool(getattr(layer, "defer_mlp_reduce", False)),
         _cute_megakernel_sig(layer),
-        getattr(layer, "steering", None) is not None,
+        _layer_steering_sig(getattr(layer, "steering", None)),
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
         engram_side_sig,
