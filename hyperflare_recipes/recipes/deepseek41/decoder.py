@@ -3571,7 +3571,7 @@ class PreparedLayer:
                     else (shard.rank, h, self.shard_tokens)
                 )
             elif self.row_shard_roce:
-                engram_row_shard = (shard.rank, tokens, self.shard_tokens)
+                engram_row_shard = (shard.rank, self.shard_tokens)
             else:
                 engram_row_shard = None
             self.engram = PreparedEngram(
