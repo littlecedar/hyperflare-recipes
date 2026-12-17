@@ -955,6 +955,7 @@ class Scratch:
         engram_chunk_rows=0,
         share_engram_residual=False,
         engram_full_projection=False,
+        engram_non_gather_rows=512,
         split_pools=None,
     ):
         def zeros(*shape, dtype=torch.bfloat16):
@@ -987,6 +988,7 @@ class Scratch:
                         world=world,
                         chunk_rows=engram_chunk_rows,
                         full_projection=engram_full_projection,
+                        non_gather_rows=engram_non_gather_rows,
                     )
                     shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
                     router_logits = zeros(tokens, experts, dtype=torch.float32)
@@ -1021,6 +1023,7 @@ class Scratch:
                         world=world,
                         chunk_rows=engram_chunk_rows,
                         full_projection=engram_full_projection,
+                        non_gather_rows=engram_non_gather_rows,
                     )
                     shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
                     router_logits = zeros(tokens, experts, dtype=torch.float32)
@@ -1057,6 +1060,7 @@ class Scratch:
                         world=world,
                         chunk_rows=engram_chunk_rows,
                         full_projection=engram_full_projection,
+                        non_gather_rows=engram_non_gather_rows,
                     )
                 pool_5.release_backing()
                 with pool_6:
@@ -1088,6 +1092,7 @@ class Scratch:
                 world=world,
                 chunk_rows=engram_chunk_rows,
                 full_projection=engram_full_projection,
+                non_gather_rows=engram_non_gather_rows,
             )
             shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
             router_logits = zeros(tokens, experts, dtype=torch.float32)

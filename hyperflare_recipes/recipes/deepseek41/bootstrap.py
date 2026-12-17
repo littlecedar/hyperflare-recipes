@@ -2899,6 +2899,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             engram_chunk_rows=prefill_engram_chunk_rows,
             share_engram_residual=share_engram_residual,
             engram_full_projection=load_engram_full,
+            engram_non_gather_rows=max(512, packed_max_tokens),
         )
         split_count = 0 if policy is None else int(policy.memory.scratch_pool_split)
         if split_count > 1:

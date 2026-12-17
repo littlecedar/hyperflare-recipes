@@ -1598,6 +1598,100 @@ def test_prepared_engram_roce_row_shard_single_and_multi_chunk(monkeypatch, pipe
     assert torch.equal(torch.cat(reassembled, dim=0), expected_mixed)
 
 
+def test_engram_full_projection_partial_covers_packed_prefill_rows():
+    scratch = decoder.Scratch.allocate(
+        4096, 8, 4, "meta", engram_chunk_rows=0,
+        engram_full_projection=True, engram_non_gather_rows=1024,
+    )
+    packed = scratch.rows(1024, 8)
+    assert packed.engram.partial.shape == (1024, 25600)
+    assert packed.engram.projected.shape == (1024, 25600)
+    small = scratch.rows(256, 1)
+    assert small.engram.partial.shape == (256, 25600)
+
+
+@pytest.mark.parametrize("compact_lookup", [False, True])
+def test_prepared_engram_packed_prefill_full_projection_uses_non_gather_partial(monkeypatch, compact_lookup):
+    class FakeLookup:
+        def __init__(self, inputs, output, *args, **kwargs):
+            self.output = output
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, source, count):
+            return torch.zeros((1024, 6144 // 4 if compact_lookup else 6144), dtype=torch.bfloat16)
+
+    class FakeChunkedAllReduce:
+        def __init__(self, source, output, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    projection_shapes = []
+
+    class FakeQuantizedProjection:
+        def __init__(self, source, weight, output, **kwargs):
+            projection_shapes.append((kwargs["name"], tuple(source.shape), tuple(output.shape)))
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(ds_engram, "PreparedEngramLookup", FakeLookup)
+    monkeypatch.setattr(ds_engram, "PreparedChunkedAllReduce", FakeChunkedAllReduce)
+    monkeypatch.setattr(ds_engram, "QuantizedProjection", FakeQuantizedProjection)
+    monkeypatch.setattr(
+        ds_engram.hyperconnection, "plan",
+        lambda caps, *, invocation: SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs)),
+    )
+    monkeypatch.setattr(ds_engram, "declare", lambda session, reqs: None)
+
+    tokens, world = 1024, 4
+    local_cols = 6144 // world
+    staged_heads = 24 // world if compact_lookup else 24
+    tables = SimpleNamespace(
+        columns=torch.arange(0, local_cols, dtype=torch.int64),
+        shard=TensorParallelShard(0, world),
+        inputs={1: SimpleNamespace(hashes=torch.zeros((tokens, staged_heads), dtype=torch.int64))},
+        token_map=(0, 1),
+        geometry=object(),
+        readiness_runtime=None,
+        no_readiness_barrier=True,
+    )
+    meta = Metadata.allocate(tokens, 1, 10, "cpu")
+    meta.positions.fill_(0)
+    meta.token_ids.zero_()
+    pool = SimpleNamespace(config=SimpleNamespace(text={"rms_norm_eps": 1e-6}))
+    weights_full = {
+        "projection_full": "proj_full_w",
+        "projection": "proj_sharded_w",
+        "weight": torch.ones(5120, dtype=torch.bfloat16),
+    }
+    source = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+    output = torch.zeros_like(source)
+    runtime = _FakeRoceRuntime(world_size=world)
+    scratch = ds_engram.EngramScratch.allocate(
+        tokens, "cpu", world=world, full_projection=True, non_gather_rows=tokens,
+    )
+    bad_scratch = replace(scratch, partial=scratch.partial[:512])
+    with pytest.raises(ValueError, match="Engram scratch must match the contiguous lookup and projection geometry"):
+        ds_engram.PreparedEngram(
+            1, weights_full, tables, source, output, meta, pool,
+            scratch=bad_scratch, session=None, name="packed", workspace=None,
+            runtime=runtime, row_shard=None,
+        )
+    engram = ds_engram.PreparedEngram(
+        1, weights_full, tables, source, output, meta, pool,
+        scratch=scratch, session=None, name="packed", workspace=None,
+        runtime=runtime, row_shard=None,
+    )
+    assert engram.use_all_gather is False
+    assert engram.use_projection_gather is False
+    assert engram.row_shard is None
+    assert projection_shapes[-1] == ("packed.projection", (tokens, local_cols), (tokens, 25600))
+
+
 def test_prepared_decoder_boundary_roce_encoder_only_and_terminal():
     tokens, world = 512, 4
     s = tokens // world

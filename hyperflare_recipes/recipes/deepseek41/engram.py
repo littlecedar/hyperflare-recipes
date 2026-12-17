@@ -1063,12 +1063,15 @@ class EngramScratch:
     projected: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, device, *, world=1, chunk_rows=0, full_projection=False, needs_gathered=True):
+    def allocate(cls, tokens, device, *, world=1, chunk_rows=0, full_projection=False, needs_gathered=True,
+                 non_gather_rows=512):
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
 
         if type(chunk_rows) is not int or chunk_rows < 0:
             raise ValueError("Engram chunk rows must be a non-negative integer")
+        if type(non_gather_rows) is not int or non_gather_rows < 1:
+            raise ValueError("Engram non-gather rows must be a positive integer")
         rows = min(tokens, chunk_rows) if chunk_rows else tokens
         if needs_gathered or world == 1:
             gathered = zeros((tokens, 6144), torch.bfloat16)
@@ -1076,7 +1079,9 @@ class EngramScratch:
         else:
             gathered = zeros((tokens, 0), torch.bfloat16)
             local = zeros((rows, 6144 // world), torch.bfloat16)
-        partial_rows = min(rows, 512) if (full_projection and world > 1 and not chunk_rows) else rows
+        # Full projection normally reaches all-gather and leaves partial unused, but graphs that
+        # cannot all-gather (such as packed multi-request prefill) project through partial rows.
+        partial_rows = min(rows, non_gather_rows) if (full_projection and world > 1 and not chunk_rows) else rows
         partial = zeros((partial_rows, 25600), torch.bfloat16)
         projected = partial if world == 1 else zeros((rows, 25600), torch.bfloat16)
         return cls(zeros(tokens, torch.bool), gathered, local, partial, projected)
