@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, replace
+import inspect
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -54,7 +55,10 @@ from hyperflare_recipes.components.deepseek_vision import (
     PreparedVision,
     PreparedVisionGeneration,
 )
-from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+from hyperflare_recipes.components.packed_speculation import (
+    PreparedPackedSpeculativeRound,
+    packed_broadcast_layout,
+)
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.parallel_draft import (
@@ -2097,6 +2101,77 @@ def test_family1_packed_spec_64_to_15_proposals_and_target_collapse():
         assert st_list[0].template_key == rep_prop.template_key
         prop_out = prop_bound.run_for(st_list[0].forward)
         assert len(prop_out) == sum(c for _, c in st_list[0].writes)
+
+
+def test_family1_packed_proposal_fused_gather_kernel_arguments(monkeypatch):
+    owner = _make_fake_spec_owner(max_batch=4, hidden=64)
+    source = _FakePackedProposalSource(owner, batch=4, width=6)
+    target = _FakePackedTarget(owner, batch=4, width=6, packed_tokens=16, use_cute_megakernel=True)
+    packed = _FakePackedRound(source, target)
+    depth = source.width - 1
+    offsets, size = packed_broadcast_layout((
+        ((source.batch, depth), torch.float32),
+        ((source.batch,), torch.int64),
+        ((source.batch,), torch.int32),
+        ((source.batch,), torch.bool),
+        ((source.batch,), torch.bool),
+    ))
+    row_bytes = max(16, (size + 15) // 16 * 16)
+    packed.fused_gather = True
+    packed.send_shape = (1, row_bytes)
+    packed.gather = lambda value: value
+    packed.slot_offset, packed.pl_offset, packed.sv_offset, packed.sub_offset = offsets[1:]
+    packed.row_bytes = row_bytes
+
+    staged = wrap_staged_forward(
+        packed, kind="speculative", name="packed-speculative4x6-drafts5-tokens16"
+    )
+    stages = staged.compiled_stages()
+    assert stages is not None
+
+    calls = []
+
+    class _RecordingWrapper:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append((self.kernel, args, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(torch.library, "wrap_triton", _RecordingWrapper)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    outputs = stages[0].forward()
+    assert len(outputs) == sum(count for _, count in stages[0].writes)
+
+    by_name = {kernel.fn.__name__: (kernel, args, kwargs) for kernel, args, kwargs in calls}
+    assert set(by_name) == {
+        "_pack_confidence_and_valid_kernel",
+        "_unpack_and_publish_confidence_kernel",
+    }
+
+    def bind(kernel, args, kwargs):
+        params = inspect.signature(kernel.fn).parameters
+        options = set(kwargs) - set(params)
+        assert options <= {"num_warps", "num_stages", "num_ctas"}
+        return inspect.signature(kernel.fn).bind(
+            *args, **{name: value for name, value in kwargs.items() if name in params}
+        )
+
+    pack = bind(*by_name["_pack_confidence_and_valid_kernel"])
+    unpack = bind(*by_name["_unpack_and_publish_confidence_kernel"])
+    for arguments in (pack.arguments, unpack.arguments):
+        assert arguments["SLOT_OFFSET"] == packed.slot_offset
+        assert arguments["PL_OFFSET"] == packed.pl_offset
+        assert arguments["SV_OFFSET"] == packed.sv_offset
+        assert arguments["SUB_OFFSET"] == packed.sub_offset
+    assert pack.arguments["Slots"].shape == (source.batch,)
+    assert pack.arguments["PrefixLimits"].shape == (source.batch,)
+    assert pack.arguments["Submitted"].shape == (source.batch,)
+    assert unpack.arguments["ROW_BYTES"] == row_bytes
+    assert unpack.arguments["WORLD"] == packed.world
 
 
 @pytest.mark.parametrize("cute_full_layer,tokens", [(False, 16), (True, 2)])
