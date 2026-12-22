@@ -18,6 +18,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 
 from .attention import AttentionScratch, PreparedAttention
 from .model import decoder_layer, norm
+from .steering import steer_residual
 
 
 @dataclass(frozen=True)
@@ -190,6 +191,7 @@ class PreparedDecoder:
     ) -> None:
         self.vocabulary_parallel = bool(vocabulary_parallel)
         self.weights = weights
+        self.steering = getattr(weights, "steering", None)
         self.scratch = scratch
         self.metadata = metadata
         self.pool = pool
@@ -321,11 +323,28 @@ class PreparedDecoder:
 
     def __call__(self, metadata=None):
         m = self.metadata if metadata is None else metadata
+        token_scale = getattr(m, "steering_scale", None)
+        if self.steering is not None and token_scale is None:
+            raise ValueError("steering-enabled Muse-Glimmer decoder requires per-token steering scale metadata")
+        if token_scale is not None and (
+            token_scale.dtype != torch.float32
+            or token_scale.ndim != 2
+            or token_scale.shape[1] != 1
+        ):
+            raise ValueError(
+                "Muse-Glimmer steering_scale must be FP32 [tokens, 1], got "
+                f"{token_scale.dtype} {tuple(token_scale.shape)}"
+            )
         hidden = self.embedding_norm(
             self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
         )
         if self.vision is not None:
             self.vision.inject(m, hidden)
+        if self.steering is not None and token_scale.shape[0] != hidden.shape[0]:
+            raise ValueError(
+                f"Muse-Glimmer steering_scale rows ({token_scale.shape[0]}) must match "
+                f"hidden token rows ({hidden.shape[0]})"
+            )
         capture = None if self.context_capture is None else self.context_capture.begin(m)
         records = [] if self.mode == "verify" else None
         for index, layer in enumerate(self.layers):
@@ -337,6 +356,8 @@ class PreparedDecoder:
             finally:
                 layer.self_attn._active_metadata = None
                 layer.self_attn._active_records = None
+            if self.steering is not None:
+                hidden = steer_residual(hidden, self.steering.layers.get(index), token_scale)
             if records is not None:
                 records.append(layer_records[0] if layer_records else None)
             if capture is not None and index in self.target_layers:

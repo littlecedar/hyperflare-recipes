@@ -95,12 +95,12 @@ def test_assistant_geometry_and_costs(checkpoint, assistant):
     bf16_layout = continuation_layout(full, shard, kv_dtype="bf16")
     assert bf16_layout.row_bytes == 100 << 20
     context = RECIPE.declared_context(RECIPE.checkpoints[0])
-    assert context == 262_144
+    assert context == 1_048_576
     assert context <= min(target.text["max_position_embeddings"], config.text["max_position_embeddings"])
     params = PreparationConfig(draft_snapshot=assistant, context=context)
     assert params.vision is True
     assert params.kv_cache_dtype == "fp8"
-    assert params.completion_token_capacity == 8
+    assert params.completion_token_capacity == 16
     assert all((batch, 1, batch) in params.speculative_round_shapes for batch in (1, 2, 4))
     plain = replace(RECIPE.parameters, speculation=None)
     assert not PreparationConfig(parameters=plain).speculative_round_shapes
@@ -158,7 +158,7 @@ def test_two_host_partitions(checkpoint, assistant, rank):
     for enabled, cost in ((True, RECIPE.ranks[2]), (False, RECIPE.plain_ranks[2])):
         assert continuation_layout(model, shard, kv_dtype="fp8", dflash=enabled).row_bytes == cost.state_row_bytes
     config = PreparationConfig(devices=(0, 0), hosts=("first", "second"), draft_snapshot=assistant)
-    assert config.completion_token_capacity == 8
+    assert config.completion_token_capacity == 16
     with pytest.raises(ValueError, match="one GPU"):
         replace(config, hosts=None)
 

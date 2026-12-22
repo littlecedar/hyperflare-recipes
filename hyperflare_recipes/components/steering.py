@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
@@ -45,10 +46,13 @@ def bind_steering_contract(
     inputs: dict[str, dict[str, dict]],
     *,
     enabled: bool,
+    maximum: float = 1.0,
 ) -> tuple[dict, ...]:
     """Attach the existing scale-only contract to text-forward graph input maps."""
     if not enabled:
         return ()
+    if isinstance(maximum, bool) or not isinstance(maximum, (int, float)) or not math.isfinite(maximum) or maximum <= 0:
+        raise ValueError("steering scale maximum must be a finite positive number")
     steering_binding = c.binding(
         STEERING_BUFFER,
         p.CORE_PARAMETER,
@@ -58,7 +62,7 @@ def bind_steering_contract(
     for kind, kind_inputs in inputs.items():
         if kind in TEXT_FORWARD_GRAPH_KINDS:
             kind_inputs[STEERING_BUFFER] = steering_binding
-    return (c.core_parameter(STEERING_PARAMETER, 0.0, minimum=0.0, maximum=1.0),)
+    return (c.core_parameter(STEERING_PARAMETER, 0.0, minimum=0.0, maximum=float(maximum)),)
 
 
 def gather_token_steering_scale(

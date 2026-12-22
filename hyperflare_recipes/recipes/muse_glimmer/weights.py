@@ -45,6 +45,7 @@ class ModelWeights:
     allocated_bytes: int
     draft: object | None = None
     vision: object | None = None
+    steering: object | None = None
     scale_scratch: tuple = ()
 
     @classmethod
@@ -58,6 +59,7 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         vision: bool = False,
+        steering_sidecar: str | None = None,
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
@@ -85,6 +87,16 @@ class ModelWeights:
 
             with transient_storage_context(core_storage):
                 vision_weights = VisionWeights.load(manifest, config, device, progress=progress)
+        steering = None
+        if steering_sidecar is not None:
+            from .steering import SteeringSidecar
+
+            steering = SteeringSidecar.load(
+                steering_sidecar,
+                device,
+                hidden_size=config.hidden,
+                layer_count=config.layers,
+            )
         return cls(
             config,
             shard,
@@ -95,6 +107,7 @@ class ModelWeights:
             allocated_tensor_bytes(device) - before,
             draft=draft,
             vision=vision_weights,
+            steering=steering,
         )
 
 

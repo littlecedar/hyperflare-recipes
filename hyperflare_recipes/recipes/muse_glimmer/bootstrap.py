@@ -93,6 +93,10 @@ class PreparationConfig(BasePreparationConfig):
     def dflash(self) -> bool:
         return self.parameters.speculation is not None
 
+    @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, MuseGlimmerParameters):
             raise TypeError("Muse-Glimmer PreparationConfig requires MuseGlimmerParameters")
@@ -210,6 +214,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
         vision=config.vision,
+        steering_sidecar=config.steering_sidecar,
     )
     del manifest
     release_unused()
@@ -244,7 +249,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        has_steering = weights.steering is not None
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, steering=has_steering)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -289,6 +295,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
+                    **(
+                        {"steering_sidecar_sha256": weights.steering.sha256.hex()}
+                        if has_steering
+                        else {}
+                    ),
                 ),
                 sort_keys=True,
             ).encode()
@@ -433,7 +444,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
                     private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
+                    m = metadata[name] = Metadata.allocate(
+                        capacity, rows, blocks, device, buffers=private, steering=has_steering
+                    )
                     scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                     decoder = PreparedDecoder(
                         mode_weights,
@@ -540,6 +553,13 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 )
             speculation.release_examples()
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        # Resume samples the normalized hidden saved by the steered text graph, so it
+        # declares the steering buffer for contract parity without re-running layers.
+        resume_inputs = (
+            *row_inputs,
+            *(("steering_scales",) if has_steering else ()),
+            "sampling_grammar_mask",
+        )
         for enabled in modes:
             suffix = "-no-mtp" if config.dflash and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -561,7 +581,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     workspace=arena,
                     name=name,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(
@@ -660,6 +680,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             draft_lag=0 if config.dflash else None,
             kv_dtype=kv_dtype,
             image_slots=image_capacity(slots, config.image_concurrency) if config.vision else 0,
+            steering=has_steering,
+            steering_scale_maximum=1.0 if weights.steering is None else weights.steering.scale_maximum,
         ),
     )
     free, total = torch.cuda.mem_get_info(device)
@@ -737,7 +759,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
-            components=("embedding", "norm", "head", "draft", "vision"),
+            components=("embedding", "norm", "head", "draft", "vision")
+            + (("steering",) if has_steering else ()),
         ),
         device=config.devices[rank],
         graphs=graphs,
