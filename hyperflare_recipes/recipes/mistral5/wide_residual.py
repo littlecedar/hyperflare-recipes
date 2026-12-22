@@ -264,6 +264,29 @@ def _rms_norm_and_store(
         tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups < (K_TILES * 4))
 
 
+@triton.jit
+def _glp_project_read(
+    mix,
+    direction_ptr,
+    strength_ptr,
+    scale,
+    cols,
+    mask,
+    HIDDEN_SIZE: tl.constexpr,
+    GLP_RANK: tl.constexpr,
+):
+    """Project one learned wide-residual read in FP32 before RMSNorm."""
+    working = mix
+    for row_idx in tl.static_range(GLP_RANK):
+        unit = tl.load(
+            direction_ptr + row_idx * HIDDEN_SIZE + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        alpha = scale * tl.load(strength_ptr + row_idx).to(tl.float32)
+        coefficient = tl.sum(working * unit, 0)
+        working = working - (alpha * coefficient) * unit
+    return working
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _wide_write_read_rms_norm_kernel(
     streams_ptr,
@@ -296,6 +319,10 @@ def _wide_write_read_rms_norm_kernel(
     eps1,
     eps2,
     max_forget,
+    glp_direction_ptr,
+    glp_strength_ptr,
+    glp_scale_ptr,
+    glp_scale_row_stride,
     NUM_STREAMS: tl.constexpr,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -307,6 +334,8 @@ def _wide_write_read_rms_norm_kernel(
     QUANTIZE2: tl.constexpr,
     WRITE: tl.constexpr,
     EXTRA_UPDATE: tl.constexpr,
+    HAS_GLP: tl.constexpr,
+    GLP_RANK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_tokens:
@@ -348,6 +377,31 @@ def _wide_write_read_rms_norm_kernel(
             logit2 = tl.load(read_logit2_ptr + s).to(tl.float32)
             factor2 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-logit2))
             mix2 = tl.fma(factor2.to(x.dtype).to(tl.float32), x.to(tl.float32), mix2)
+
+    if HAS_GLP:
+        glp_scale = tl.load(glp_scale_ptr + row * glp_scale_row_stride).to(tl.float32)
+        if glp_scale != 0.0:
+            mix1 = _glp_project_read(
+                mix1,
+                glp_direction_ptr,
+                glp_strength_ptr,
+                glp_scale,
+                cols,
+                mask,
+                HIDDEN_SIZE,
+                GLP_RANK,
+            )
+            if READ2:
+                mix2 = _glp_project_read(
+                    mix2,
+                    glp_direction_ptr,
+                    glp_strength_ptr,
+                    glp_scale,
+                    cols,
+                    mask,
+                    HIDDEN_SIZE,
+                    GLP_RANK,
+                )
 
     _rms_norm_and_store(
         mix1,
@@ -402,6 +456,54 @@ def _num_warps_for_block(block_size: int, tokens: int = 1) -> int:
     if block_size >= 4096 and tokens >= 1024:
         return 32
     return min(max(block_size // 256, 4), 16)
+
+
+_GLP_MAX_RANK = 3
+
+
+def _validate_glp_read(
+    direction: torch.Tensor | None,
+    strength: torch.Tensor | None,
+    scale: torch.Tensor | None,
+    *,
+    tokens: int,
+    hidden: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Validate an optional pre-RMSNorm GLP read projection and return its contiguous operands."""
+    if direction is None and strength is None and scale is None:
+        return None
+    if direction is None or strength is None or scale is None:
+        raise ValueError("GLP read steering requires glp_direction, glp_strength, and glp_scale together")
+    if (
+        direction.ndim != 2
+        or not 1 <= direction.shape[0] <= _GLP_MAX_RANK
+        or direction.shape[1] != hidden
+        or direction.dtype != torch.float32
+        or direction.device != device
+        or not direction.is_contiguous()
+    ):
+        raise ValueError(
+            f"glp_direction must be contiguous FP32 [R,{hidden}] with 1 <= R <= {_GLP_MAX_RANK} "
+            "on the stream device"
+        )
+    rank = int(direction.shape[0])
+    if (
+        strength.dtype != torch.float32
+        or strength.shape != (rank,)
+        or strength.device != device
+        or not strength.is_contiguous()
+    ):
+        raise ValueError(f"glp_strength must be contiguous FP32[{rank}] on the stream device")
+    if (
+        scale.dtype != torch.float32
+        or scale.ndim != 2
+        or scale.shape != (tokens, 1)
+        or scale.device != device
+        or not scale.is_contiguous()
+    ):
+        raise ValueError(f"glp_scale must be contiguous FP32 {(tokens, 1)} on the stream device")
+    return direction, strength, scale
 
 
 def expand_embedding(
@@ -529,6 +631,9 @@ def _launch_fused_wide(
     retention_logit: torch.Tensor | None = None,
     max_forget: float = 0.1,
     out_streams: torch.Tensor | None = None,
+    glp_direction: torch.Tensor | None = None,
+    glp_strength: torch.Tensor | None = None,
+    glp_scale: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -537,6 +642,14 @@ def _launch_fused_wide(
     MXFP8Activation | None,
 ]:
     tokens, num_streams, hidden, row_stride, stream_stride = _validate_streams(streams)
+    glp = _validate_glp_read(
+        glp_direction,
+        glp_strength,
+        glp_scale,
+        tokens=tokens,
+        hidden=hidden,
+        device=streams.device,
+    )
     write = update is not None
     read2 = read_logit_2 is not None
     if read2 and norm_weight_2 is None:
@@ -610,7 +723,26 @@ def _launch_fused_wide(
 
         def _cpu_read_norm(r_logit: torch.Tensor, w: torch.Tensor, eps: float, dst: torch.Tensor) -> None:
             factors = torch.sigmoid(r_logit.float()).to(new_streams.dtype).view(1, num_streams, 1)
-            mix = (new_streams * factors).sum(dim=1).to(w.dtype).float()
+            mix = (new_streams * factors).sum(dim=1)
+            if glp is not None:
+                direction, strength, scale = glp
+                scale_rows = scale[:tokens, 0]
+                active = torch.nonzero(scale_rows != 0.0, as_tuple=False).flatten()
+                if active.numel():
+                    fp32_factors = torch.sigmoid(r_logit.float()).to(new_streams.dtype).float().view(
+                        1, num_streams, 1
+                    )
+                    working = (new_streams.index_select(0, active).float() * fp32_factors).sum(dim=1)
+                    active_scale = scale_rows.index_select(0, active).unsqueeze(1)
+                    for row_idx in range(int(direction.shape[0])):
+                        unit = direction[row_idx].float()
+                        coefficient = (working * unit).sum(dim=-1, keepdim=True)
+                        alpha = active_scale * strength[row_idx].float()
+                        working = working - (alpha * coefficient) * unit
+                    steered = working.to(mix.dtype)
+                    mix = mix.clone()
+                    mix.index_copy_(0, active, steered)
+            mix = mix.to(w.dtype).float()
             inv = torch.rsqrt(mix.square().mean(dim=-1, keepdim=True) + eps)
             dst.copy_((mix * inv * w.float()).to(w.dtype))
 
@@ -664,6 +796,10 @@ def _launch_fused_wide(
         float(eps_1),
         float(eps_2),
         float(max_forget) if write else 0.0,
+        streams if glp is None else glp[0],
+        streams if glp is None else glp[1],
+        streams if glp is None else glp[2],
+        0 if glp is None else int(glp[2].stride(0)),
     )
     options = dict(
         NUM_STREAMS=num_streams,
@@ -677,6 +813,8 @@ def _launch_fused_wide(
         QUANTIZE2=quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
+        HAS_GLP=glp is not None,
+        GLP_RANK=1 if glp is None else int(glp[0].shape[0]),
         num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
     )
@@ -698,6 +836,9 @@ def read_rms_norm(
     store_normed: bool = True,
     out: torch.Tensor | None = None,
     mxfp8_out: MXFP8Activation | None = None,
+    glp_direction: torch.Tensor | None = None,
+    glp_strength: torch.Tensor | None = None,
+    glp_scale: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, MXFP8Activation]:
     """Read ``sum_s sigmoid(r_s) * R_s`` and apply RMSNorm, with optional fused MXFP8 output.
 
@@ -713,6 +854,9 @@ def read_rms_norm(
         emit_mxfp8_1=emit_mxfp8,
         out_1=out,
         mxfp8_out_1=mxfp8_out,
+        glp_direction=glp_direction,
+        glp_strength=glp_strength,
+        glp_scale=glp_scale,
     )
     if emit_mxfp8:
         assert mx_1 is not None
@@ -728,6 +872,9 @@ def readout_norm(
     *,
     eps: float = 1e-5,
     out: torch.Tensor | None = None,
+    glp_direction: torch.Tensor | None = None,
+    glp_strength: torch.Tensor | None = None,
+    glp_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Final ``wide_residual_readout`` + ``norm.weight`` collapse ``[T, 3, H] -> [T, H]`` BF16."""
     result = read_rms_norm(
@@ -738,6 +885,9 @@ def readout_norm(
         emit_mxfp8=False,
         store_normed=True,
         out=out,
+        glp_direction=glp_direction,
+        glp_strength=glp_strength,
+        glp_scale=glp_scale,
     )
     assert isinstance(result, torch.Tensor)
     return result
@@ -766,6 +916,9 @@ def write_and_dual_read_norm(
     mxfp8_out_1: MXFP8Activation | None = None,
     out_2: torch.Tensor | None = None,
     mxfp8_out_2: MXFP8Activation | None = None,
+    glp_direction: torch.Tensor | None = None,
+    glp_strength: torch.Tensor | None = None,
+    glp_scale: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     tuple[torch.Tensor | None, MXFP8Activation | None],
@@ -802,6 +955,9 @@ def write_and_dual_read_norm(
         retention_logit=retention_logit,
         max_forget=max_forget,
         out_streams=out_streams,
+        glp_direction=glp_direction,
+        glp_strength=glp_strength,
+        glp_scale=glp_scale,
     )
     second = (res_out_2, res_mx_2) if read_logit_2 is not None else None
     return new_streams, (res_out_1, res_mx_1), second
@@ -829,6 +985,9 @@ class PreparedWideWriteDualRead:
         eps_2: float = 1e-5,
         store_normed_2: bool = True,
         emit_mxfp8_2: bool = False,
+        glp_direction: torch.Tensor | None = None,
+        glp_strength: torch.Tensor | None = None,
+        glp_scale: torch.Tensor | None = None,
     ) -> None:
         tokens, num_streams, hidden, row_stride, stream_stride = _validate_streams(streams)
         self.tokens = tokens
@@ -844,6 +1003,14 @@ class PreparedWideWriteDualRead:
         self.emit_mxfp8_1 = bool(emit_mxfp8_1)
         self.store_normed_2 = bool(self.read2 and store_normed_2)
         self.emit_mxfp8_2 = bool(self.read2 and emit_mxfp8_2)
+        self.glp = _validate_glp_read(
+            glp_direction,
+            glp_strength,
+            glp_scale,
+            tokens=tokens,
+            hidden=hidden,
+            device=streams.device,
+        )
 
         self.read_logit_1 = read_logit_1.contiguous()
         self.norm_weight_1 = norm_weight_1.contiguous()
@@ -868,12 +1035,18 @@ class PreparedWideWriteDualRead:
             QUANTIZE2=self.emit_mxfp8_2,
             WRITE=self.write,
             EXTRA_UPDATE=self.extra_update,
+            HAS_GLP=self.glp is not None,
+            GLP_RANK=1 if self.glp is None else int(self.glp[0].shape[0]),
             num_warps=_num_warps_for_block(block_size, tokens),
             enable_fp_fusion=False,
         )
 
         # Warm up specialization with declaration-shaped temporary views.
         dev = streams.device
+        glp_dir = streams if self.glp is None else self.glp[0]
+        glp_strength = streams if self.glp is None else self.glp[1]
+        glp_scale = streams if self.glp is None else self.glp[2]
+        glp_scale_row_stride = 0 if self.glp is None else int(self.glp[2].stride(0))
         out1 = torch.empty((tokens, hidden), dtype=norm_weight_1.dtype, device=dev) if self.store_normed_1 else streams
         mx1 = allocate_mxfp8_activation(tokens, hidden, dev) if self.emit_mxfp8_1 else None
         out2 = torch.empty((tokens, hidden), dtype=self.norm_weight_2.dtype, device=dev) if self.store_normed_2 else streams
@@ -912,6 +1085,10 @@ class PreparedWideWriteDualRead:
             self.eps_1,
             self.eps_2,
             self.max_forget if self.write else 0.0,
+            glp_dir,
+            glp_strength,
+            glp_scale,
+            glp_scale_row_stride,
         )
         self.compiled = prepare_triton(_wide_write_read_rms_norm_kernel, warm_args, self.grid, **self.options).compiled
 
@@ -988,6 +1165,10 @@ class PreparedWideWriteDualRead:
             self.eps_1,
             self.eps_2,
             self.max_forget if self.write else 0.0,
+            streams if self.glp is None else self.glp[0],
+            streams if self.glp is None else self.glp[1],
+            streams if self.glp is None else self.glp[2],
+            0 if self.glp is None else int(self.glp[2].stride(0)),
         )
         launch_triton(_wide_write_read_rms_norm_kernel, self.compiled, args, self.grid, **self.options)
         second = (res_out_2, res_mx_2) if self.read2 else None

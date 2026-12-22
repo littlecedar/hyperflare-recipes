@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.steering import SteeringSidecarV2
+from hyperflare_recipes.components.steering import (
+    GLP_HOOK_POINT,
+    GLPReadSidecar,
+    SteeringSidecarV2,
+)
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     _aligned_range,
@@ -63,6 +67,9 @@ _VISION_PREFIXES = (
     "vision_language_adapter.",
     "mm_embeddings.",
 )
+
+NEMOCHONK_GLP_BASE_MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+NEMOCHONK_GLP_BASE_REVISION = "734979ee6f2e51b194a223139ce58b00f7a6dde2"
 
 
 @dataclass(frozen=True)
@@ -431,6 +438,7 @@ class Mistral5Weights:
     mtp: MTPWeights | None
     allocated_bytes: int
     steering: SteeringSidecarV2 | None = None
+    glp_steering: GLPReadSidecar | None = None
     mapped_host_bytes: int = 0
 
     @classmethod
@@ -445,6 +453,7 @@ class Mistral5Weights:
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
         steering_sidecar: str | Path | None = None,
+        glp_steering: str | Path | None = None,
         tiered_packer: TieredExpertExtentPacker | None = None,
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
@@ -458,6 +467,8 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if steering_sidecar is not None and glp_steering is not None:
+            raise ValueError("steering_sidecar and glp_steering are mutually exclusive")
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -538,6 +549,20 @@ class Mistral5Weights:
             if steering_sidecar is not None
             else None
         )
+        glp = (
+            GLPReadSidecar.load(
+                glp_steering,
+                torch.device(device),
+                hidden_size=manifest.config.dim,
+                layer_count=len(manifest.config.blocks),
+                expected_base_model=NEMOCHONK_GLP_BASE_MODEL,
+                expected_base_revision=NEMOCHONK_GLP_BASE_REVISION,
+                expected_hook_point=GLP_HOOK_POINT,
+                label="Mistral 5 GLP",
+            )
+            if glp_steering is not None
+            else None
+        )
         return cls(
             config=manifest.config,
             shard=shard,
@@ -549,6 +574,7 @@ class Mistral5Weights:
             mtp=mtp,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             steering=steering,
+            glp_steering=glp,
             mapped_host_bytes=loader.mapped_host_bytes,
         )
 

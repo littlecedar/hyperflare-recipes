@@ -522,6 +522,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def glp_steering(self) -> str | None:
+        return self.parameters.glp_steering
+
+    @property
     def tiered_moe_offload(self) -> TieredMoeOffloadParameters:
         return self.parameters.tiered_moe_offload
 
@@ -2752,6 +2756,7 @@ def _preparation_identities(
     world_size: int,
     *,
     steering_sidecar_sha256: str | None = None,
+    glp_steering_sha256: str | None = None,
     tiered_identity: dict[str, str] | None = None,
     has_global_kv_tap: bool | None = None,
 ) -> tuple[str, dict[str, object], str]:
@@ -2778,6 +2783,8 @@ def _preparation_identities(
         forward_namespace["packed_prefill"] = True
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if glp_steering_sha256 is not None:
+        forward_namespace["glp_steering_sha256"] = glp_steering_sha256
     if tiered_identity:
         forward_namespace.update(tiered_identity)
     gkv_active = (
@@ -2990,6 +2997,7 @@ def prepare_rank(
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
                 steering_sidecar=config.steering_sidecar,
+                glp_steering=config.glp_steering,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
                 mtp_overlay=config.mtp_overlay,
@@ -3144,7 +3152,7 @@ def _prepare_rank_body(
             backed_slots=backed_slots,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=slots)
-        has_steering = weights.steering is not None
+        has_steering = weights.steering is not None or weights.glp_steering is not None
         inputs = BatchInputs.allocate(
             max(config.prefill_chunk_size, config.packed_prefill_max_tokens, config.mixed_max_tokens),
             blocks,
@@ -3243,6 +3251,7 @@ def _prepare_rank_body(
             config,
             shard.world_size,
             steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
+            glp_steering_sha256=None if weights.glp_steering is None else weights.glp_steering.sha256.hex(),
             tiered_identity=tiered.identity_fields(),
             has_global_kv_tap=has_global_kv_tap,
         )
@@ -4166,6 +4175,8 @@ def _prepare_rank_body(
         weight_components["weights.mtp"] = "mtp"
     if weights.steering is not None:
         weight_components["weights.steering"] = "steering"
+    if weights.glp_steering is not None:
+        weight_components["weights.glp_steering"] = "glp_steering"
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"

@@ -724,7 +724,12 @@ class PreparedMistral5Decoder:
         self.mode = mode
         self.device = metadata.token_ids.device
         self.tokens = int(metadata.token_ids.numel())
-        if weights.steering is not None:
+        glp_steering = getattr(weights, "glp_steering", None)
+        if weights.steering is not None and glp_steering is not None:
+            raise ValueError(
+                "PreparedMistral5Decoder cannot combine writer-side schema-v2 steering with GLP learned-read steering"
+            )
+        if weights.steering is not None or glp_steering is not None:
             if metadata.steering_scale is None:
                 raise ValueError("steering-enabled Mistral 5 decoder requires metadata.steering_scale")
             if (
@@ -736,6 +741,16 @@ class PreparedMistral5Decoder:
                     f"metadata.steering_scale must be FP32 {(self.tokens, 1)} on {self.device}, "
                     f"got {metadata.steering_scale.dtype} {tuple(metadata.steering_scale.shape)} "
                     f"on {metadata.steering_scale.device}"
+                )
+        if glp_steering is not None:
+            invalid_layers = [
+                layer for layer in glp_steering.layers
+                if type(layer) is not int or not 0 <= layer < len(weights.blocks)
+            ]
+            if invalid_layers:
+                raise ValueError(
+                    f"GLP learned-read steering names layers outside the {len(weights.blocks)}-block decoder: "
+                    f"{sorted(str(layer) for layer in invalid_layers)}"
                 )
         self.stream_overlap = bool(stream_overlap)
         self.compute_logits = bool(compute_logits)
@@ -916,6 +931,22 @@ class PreparedMistral5Decoder:
         num_blocks = len(weights.blocks)
         if num_blocks == 0:
             raise ValueError("Mistral5Weights must contain at least one decoder block")
+
+        def _glp_read_kwargs(layer_idx: int) -> dict[str, torch.Tensor]:
+            # GLP projection mirrors msuiche's learned-read adapter: only the block-final fused
+            # write/read (next-block mixer/shortcut reads or final readout) is projected. The
+            # entry read and the intra-block mixer->FFN read remain unsteered.
+            if glp_steering is None:
+                return {}
+            layer = glp_steering.layers.get(layer_idx)
+            if layer is None:
+                return {}
+            assert metadata.steering_scale is not None
+            return dict(
+                glp_direction=layer.basis,
+                glp_strength=layer.strength,
+                glp_scale=metadata.steering_scale,
+            )
 
         first_block = weights.blocks[0]
         first_sc_logit, first_sc_norm = _block_shortcut_read(first_block)
@@ -1172,6 +1203,7 @@ class PreparedMistral5Decoder:
                 eps_2=eps,
                 store_normed_2=True,
                 emit_mxfp8_2=False,
+                **_glp_read_kwargs(spec.block_idx),
             )
             prepared_blocks.append(
                 _PreparedBlock(

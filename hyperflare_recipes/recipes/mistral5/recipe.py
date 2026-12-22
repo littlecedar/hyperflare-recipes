@@ -599,6 +599,22 @@ class Mistral5Parameters(RecipeParameters):
         ),
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    glp_steering: str | None = param(
+        None,
+        flag="--glp-steering",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help=(
+            "path to a GLP v3 GGUF learned-read steering vector (project mode, rank 1..3 orthonormal "
+            "directions at residual_stream_post_layer, base model/revision pinned to NemoChonk Nano) "
+            "projected in FP32 at the block-final wide-residual reads (next-block mixer/shortcut reads "
+            "and the final readout) before RMSNorm, scaled per request by core_parameters.steering_scale "
+            "in [0, 1]; mutually exclusive with --steering-sidecar"
+        ),
+        status_label=lambda v: f"GLP steering ({Path(v).name})" if v else None,
+    )
     tiered_moe_offload: TieredMoeOffloadParameters = _Mistral5OffloadParameters(
         # Resolved dynamically per checkpoint in _Mistral5OffloadParameters.adjust_weights_bytes.
         offloaded_expert_bytes=0,
@@ -619,6 +635,12 @@ class Mistral5Parameters(RecipeParameters):
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
         ):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
+        if self.glp_steering is not None and (
+            not isinstance(self.glp_steering, str) or not self.glp_steering.strip()
+        ):
+            raise ValueError("glp_steering must be None or a non-empty path string")
+        if self.steering_sidecar is not None and self.glp_steering is not None:
+            raise ValueError("glp_steering and steering_sidecar are mutually exclusive")
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
@@ -634,6 +656,10 @@ class Mistral5Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+        if self.glp_steering is not None:
+            glp_path = Path(self.glp_steering).expanduser()
+            if not glp_path.is_file():
+                raise UsageError(f"--glp-steering file does not exist: {glp_path}")
         if self.gdp_quantization.gdp_quantization == "mxfp8" and context.world_size is not None:
             if not _gdp_mxfp8_supported(context.world_size, context.checkpoint):
                 hidden_size, _, qkv_gate_rows, out_cols = _gdp_mxfp8_dimensions(context.checkpoint)
@@ -695,6 +721,15 @@ class Mistral5Parameters(RecipeParameters):
             except OSError as exc:
                 raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
             entries.append(("mistral5.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if self.glp_steering is not None:
+            # Weight reuse compares target parameters independently of the forward cache.
+            path = Path(self.glp_steering).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = hashlib.file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --glp-steering file {path}: {exc}") from exc
+            entries.append(("mistral5.glp_steering_sha256", ParameterScope.TARGET_WEIGHT, digest))
         return entries
 
     def uses_low_vram_host_mapped_weights(self, context: ParameterContext) -> bool:

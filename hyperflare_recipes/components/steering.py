@@ -9,8 +9,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
+import struct
 from types import MappingProxyType
 from typing import TypeVar
 
@@ -29,6 +31,38 @@ T = TypeVar("T")
 STEERING_PARAMETER = "steering_scale"
 STEERING_BUFFER = "steering_scales"
 MAX_SUBSPACE_RANK = 3
+
+GLP_V3_FORMAT = "glp-v3-read"
+GLP_SPEC_VERSION = 3
+GLP_HOOK_POINT = "residual_stream_post_layer"
+MAX_GLP_RANK = 3
+
+_GGUF_MAGIC = b"GGUF"
+_GGUF_VERSION = 3
+_GGUF_TYPE_STRING = 8
+_GGUF_TYPE_ARRAY = 9
+_GGUF_DTYPE_F32 = 0
+_GGUF_SCALARS: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),
+    1: ("<b", 1),
+    2: ("<H", 2),
+    3: ("<h", 2),
+    4: ("<I", 4),
+    5: ("<i", 4),
+    6: ("<f", 4),
+    7: ("<?", 1),
+    10: ("<Q", 8),
+    11: ("<q", 8),
+    12: ("<d", 8),
+}
+_GLP_FORBIDDEN_METADATA_KEYS = (
+    "glp.clamp_tau",
+    "glp.layer_biases",
+    "glp.layer_taus",
+    "glp.orientation_margin",
+    "glp.probe_sha256",
+)
+_GLP_DIRECTION_RE = re.compile(r"^direction\.([0-9]+)(?:\.([0-9]+))?$")
 
 TEXT_FORWARD_GRAPH_KINDS: frozenset[str] = frozenset((
     "prefill",
@@ -317,6 +351,448 @@ class SteeringSidecarV2:
             raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer "
                              "with nonzero read and write directions")
         return cls(MappingProxyType({i: branch.persist(device) for i, branch in layers.items()}), digest, metadata["read_site"])
+
+
+def _glp_unpack_checked(fmt: str, data: bytes, offset: int, size: int, label: str) -> tuple[tuple, int]:
+    if offset < 0 or offset + size > len(data):
+        raise ValueError(f"{label}: truncated GGUF container")
+    return struct.unpack_from(fmt, data, offset), offset + size
+
+
+def _glp_read_string(data: bytes, offset: int, label: str) -> tuple[str, int]:
+    (length,), offset = _glp_unpack_checked("<Q", data, offset, 8, label)
+    if offset + length > len(data):
+        raise ValueError(f"{label}: truncated GGUF string")
+    try:
+        text = data[offset:offset + length].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label}: invalid UTF-8 string in GGUF metadata") from exc
+    return text, offset + length
+
+
+def _glp_read_value(data: bytes, offset: int, vtype: int, label: str) -> tuple[object, int]:
+    if vtype == _GGUF_TYPE_STRING:
+        return _glp_read_string(data, offset, label)
+    if vtype == _GGUF_TYPE_ARRAY:
+        (etype, count), offset = _glp_unpack_checked("<IQ", data, offset, 12, label)
+        if etype in _GGUF_SCALARS:
+            fmt, width = _GGUF_SCALARS[etype]
+            total = count * width
+            if offset + total > len(data):
+                raise ValueError(f"{label}: truncated GGUF scalar array")
+            values = struct.unpack_from(f"<{count}{fmt[1]}", data, offset)
+            return values, offset + total
+        items = []
+        for _ in range(count):
+            item, offset = _glp_read_value(data, offset, etype, label)
+            items.append(item)
+        return tuple(items), offset
+    scalar = _GGUF_SCALARS.get(vtype)
+    if scalar is None:
+        raise ValueError(f"{label}: unsupported GGUF metadata type {vtype}")
+    fmt, width = scalar
+    (value,), offset = _glp_unpack_checked(fmt, data, offset, width, label)
+    return value, offset
+
+
+def read_glp_gguf(raw_bytes: bytes, *, label: str = "GLP") -> tuple[dict[str, object], dict[str, tuple[tuple[int, ...], bytes]]]:
+    """Parse a GGUF v3 GLP control-vector container into metadata and raw F32 tensor payloads."""
+    if len(raw_bytes) < 24 or raw_bytes[:4] != _GGUF_MAGIC:
+        raise ValueError(f"{label}: bad magic, not a GGUF file")
+    (version, n_tensors, n_kv), offset = _glp_unpack_checked("<IQQ", raw_bytes, 4, 20, label)
+    if version != _GGUF_VERSION:
+        raise ValueError(f"{label}: GGUF version {version}, expected {_GGUF_VERSION}")
+
+    meta: dict[str, object] = {}
+    for _ in range(n_kv):
+        key, offset = _glp_read_string(raw_bytes, offset, label)
+        (vtype,), offset = _glp_unpack_checked("<I", raw_bytes, offset, 4, label)
+        value, offset = _glp_read_value(raw_bytes, offset, vtype, label)
+        meta[key] = value
+
+    infos: list[tuple[str, tuple[int, ...], int, int]] = []
+    seen_names: set[str] = set()
+    for _ in range(n_tensors):
+        name, offset = _glp_read_string(raw_bytes, offset, label)
+        if name in seen_names:
+            raise ValueError(f"{label}: duplicate GGUF tensor name {name!r}")
+        seen_names.add(name)
+        (ndim,), offset = _glp_unpack_checked("<I", raw_bytes, offset, 4, label)
+        if ndim > 8:
+            raise ValueError(f"{label}: tensor {name!r} has invalid rank {ndim}")
+        dims, offset = _glp_unpack_checked(f"<{ndim}Q", raw_bytes, offset, 8 * ndim, label)
+        (dtype, tensor_offset), offset = _glp_unpack_checked("<IQ", raw_bytes, offset, 12, label)
+        infos.append((name, tuple(int(d) for d in dims), int(dtype), int(tensor_offset)))
+
+    raw_align = meta.get("general.alignment", 32)
+    if isinstance(raw_align, bool) or not isinstance(raw_align, int) or raw_align < 1 or (raw_align & (raw_align - 1)):
+        raise ValueError(f"{label}: invalid general.alignment {raw_align!r}")
+    data_start = ((offset + raw_align - 1) // raw_align) * raw_align
+
+    tensors: dict[str, tuple[tuple[int, ...], bytes]] = {}
+    for name, dims, dtype, tensor_offset in infos:
+        if dtype != _GGUF_DTYPE_F32:
+            raise ValueError(f"{label}: tensor {name!r} must be F32 (ggml dtype 0), got {dtype}")
+        numel = 1
+        for dim in dims:
+            numel *= dim
+        byte_len = numel * 4
+        start = data_start + tensor_offset
+        end = start + byte_len
+        if start < data_start or end > len(raw_bytes):
+            raise ValueError(f"{label}: tensor {name!r} payload exceeds GGUF file bounds")
+        tensors[name] = (dims, raw_bytes[start:end])
+    return meta, tensors
+
+
+def _glp_int(meta: Mapping[str, object], key: str, *, required: bool, default: int | None = None, label: str) -> int:
+    value = meta.get(key)
+    if value is None or value == "":
+        if required:
+            raise ValueError(f"{label}: missing required {key}")
+        assert default is not None
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{label}: {key} must be an integer, got boolean")
+    try:
+        numeric = float(str(value))
+    except ValueError as exc:
+        raise ValueError(f"{label}: {key}={value!r} is not an integer") from exc
+    if not math.isfinite(numeric) or numeric != int(numeric):
+        raise ValueError(f"{label}: {key}={value!r} is not an integer")
+    return int(numeric)
+
+
+def _glp_float(meta: Mapping[str, object], key: str, *, default: float, label: str) -> float:
+    value = meta.get(key)
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{label}: {key} must be a finite float, got boolean")
+    try:
+        numeric = float(str(value))
+    except ValueError as exc:
+        raise ValueError(f"{label}: {key}={value!r} is not a float") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label}: {key}={value!r} must be finite")
+    return numeric
+
+
+def _glp_bool(meta: Mapping[str, object], key: str, *, required: bool, label: str) -> bool | None:
+    value = meta.get(key)
+    if value is None:
+        if required:
+            raise ValueError(f"{label}: missing required {key}")
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ("true", "false", "1", "0"):
+        return value.strip().lower() in ("true", "1")
+    raise ValueError(f"{label}: {key}={value!r} must be a boolean")
+
+
+def _glp_parse_float_list(raw: object, *, key: str, expected_length: int | None, label: str) -> list[float]:
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise ValueError(f"{label}: {key} must be a non-empty comma-separated float list")
+        parts = [item.strip() for item in raw.replace(" ", ",").split(",") if item.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        raise ValueError(f"{label}: {key} must be a non-empty comma-separated float list or array")
+    if not parts:
+        raise ValueError(f"{label}: {key} must be a non-empty comma-separated float list")
+    values: list[float] = []
+    for item in parts:
+        if isinstance(item, bool):
+            raise ValueError(f"{label}: {key} entry {item!r} must be a finite nonnegative number")
+        try:
+            numeric = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label}: invalid {key} entry {item!r}") from exc
+        if not math.isfinite(numeric) or numeric < 0.0:
+            raise ValueError(f"{label}: {key} entry {item!r} must be finite and nonnegative")
+        values.append(numeric)
+    if expected_length is not None and len(values) != expected_length:
+        raise ValueError(f"{label}: {key} has {len(values)} entries, expected {expected_length}")
+    return values
+
+
+def _glp_parse_layer_ids(raw: object, *, label: str) -> list[int]:
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise ValueError(f"{label}: glp.layer_ids_zero_based must be a non-empty layer list")
+        tokens = [item.strip() for item in raw.replace(" ", ",").split(",") if item.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        raise ValueError(f"{label}: glp.layer_ids_zero_based must be a layer list or string")
+    layers: list[int] = []
+    for token in tokens:
+        if isinstance(token, bool):
+            raise ValueError(f"{label}: invalid glp.layer_ids_zero_based entry {token!r}")
+        if isinstance(token, (int, float)) and not isinstance(token, bool):
+            numeric = float(token)
+            if not math.isfinite(numeric) or numeric != int(numeric):
+                raise ValueError(f"{label}: invalid glp.layer_ids_zero_based entry {token!r}")
+            layers.append(int(numeric))
+            continue
+        if not isinstance(token, str):
+            raise ValueError(f"{label}: invalid glp.layer_ids_zero_based entry {token!r}")
+        range_sep = "-" if token[:1].isdigit() else None
+        if range_sep is not None and "-" in token:
+            start_text, end_text = token.split("-", 1)
+            if not start_text.isdigit() or not end_text.isdigit():
+                raise ValueError(f"{label}: invalid glp.layer_ids_zero_based range {token!r}")
+            start, end = int(start_text), int(end_text)
+            if end < start:
+                raise ValueError(f"{label}: descending glp.layer_ids_zero_based range {token!r}")
+            layers.extend(range(start, end + 1))
+            continue
+        if not token.isdigit():
+            raise ValueError(f"{label}: invalid glp.layer_ids_zero_based entry {token!r}")
+        layers.append(int(token))
+    if not layers or len(layers) != len(set(layers)):
+        raise ValueError(f"{label}: glp.layer_ids_zero_based must list unique layer ids")
+    return layers
+
+
+def _glp_parse_layer_scales(raw: object, *, valid_layers: set[int], label: str) -> dict[int, float]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label}: glp.layer_scales must be a non-empty comma-separated L:m list")
+    scales: dict[int, float] = {}
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item or ":" not in item:
+            raise ValueError(f"{label}: malformed glp.layer_scales entry {entry!r}")
+        layer_str, scale_str = item.split(":", 1)
+        try:
+            layer_idx = int(layer_str.strip())
+            scale_val = float(scale_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"{label}: malformed glp.layer_scales entry {entry!r}") from exc
+        if layer_idx in scales:
+            raise ValueError(f"{label}: duplicate layer {layer_idx} in glp.layer_scales")
+        if layer_idx not in valid_layers:
+            raise ValueError(f"{label}: glp.layer_scales references absent layer {layer_idx}")
+        if not math.isfinite(scale_val) or scale_val < 0.0:
+            raise ValueError(f"{label}: glp.layer_scales[{layer_idx}]={scale_val!r} must be finite and nonnegative")
+        scales[layer_idx] = scale_val
+    return scales
+
+
+@weight_container(("basis", "strength"))
+@dataclass(frozen=True)
+class GLPReadLayer:
+    """Orthonormal read directions and effective per-direction alpha for one decoder block."""
+
+    basis: torch.Tensor
+    strength: torch.Tensor
+
+    @property
+    def direction(self) -> torch.Tensor:
+        return self.basis
+
+    @property
+    def alpha(self) -> torch.Tensor:
+        return self.strength
+
+    def persist(self, device: torch.device) -> GLPReadLayer:
+        basis = persistent_empty(self.basis.shape, torch.float32, device).copy_(self.basis)
+        strength = persistent_empty(self.strength.shape, torch.float32, device).copy_(self.strength)
+        record_numeric_tensor(basis)
+        record_numeric_tensor(strength)
+        return GLPReadLayer(basis, strength)
+
+
+@weight_container(("layers",))
+@dataclass(frozen=True)
+class GLPReadSidecar:
+    """Validated GLP v3 learned-read projection vectors with fail-closed GGUF metadata gates."""
+
+    layers: Mapping[int, GLPReadLayer]
+    sha256: bytes
+    format: str = GLP_V3_FORMAT
+    rank: int = 1
+    alpha_default: float = 1.0
+
+    @classmethod
+    def load(
+        cls,
+        path: str | Path,
+        device: torch.device,
+        *,
+        hidden_size: int,
+        layer_count: int | None = None,
+        expected_base_model: str | None = None,
+        expected_base_revision: str | None = None,
+        expected_hook_point: str = GLP_HOOK_POINT,
+        label: str = "GLP",
+    ) -> GLPReadSidecar:
+        """Parse and validate a GLP v3 GGUF control vector before allocating persistent device tensors."""
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.is_file():
+            raise ValueError(f"{label}: steering sidecar is not a file: {resolved}")
+        raw_bytes = resolved.read_bytes()
+        digest = hashlib.sha256(raw_bytes).digest()
+        meta, raw_tensors = read_glp_gguf(raw_bytes, label=label)
+
+        mode = meta.get("glp.mode")
+        if mode != "project":
+            raise ValueError(
+                f"{label}: glp.mode={mode!r}; this reader requires projective steering (glp.mode='project')"
+            )
+        spec_version = _glp_int(meta, "glp.spec_version", required=True, label=label)
+        if spec_version != GLP_SPEC_VERSION:
+            raise ValueError(
+                f"{label}: glp.spec_version={spec_version}; this loader implements GLP spec_version {GLP_SPEC_VERSION} only"
+            )
+        hook_point = meta.get("glp.hook_point")
+        if hook_point != expected_hook_point:
+            raise ValueError(f"{label}: glp.hook_point={hook_point!r}; expected {expected_hook_point!r}")
+        derived_at = meta.get("glp.derived_at")
+        if derived_at is not None and derived_at != hook_point:
+            raise ValueError(
+                f"{label}: glp.derived_at={derived_at!r} disagrees with glp.hook_point={hook_point!r}"
+            )
+
+        base_model = meta.get("glp.base_model")
+        if not isinstance(base_model, str) or not base_model:
+            raise ValueError(f"{label}: missing required glp.base_model")
+        if expected_base_model is not None and base_model != expected_base_model:
+            raise ValueError(f"{label}: glp.base_model={base_model!r}; expected {expected_base_model!r}")
+        base_revision = meta.get("glp.base_revision")
+        if not isinstance(base_revision, str) or not base_revision:
+            raise ValueError(f"{label}: missing required glp.base_revision")
+        if expected_base_revision is not None and base_revision != expected_base_revision:
+            raise ValueError(f"{label}: glp.base_revision={base_revision!r}; expected {expected_base_revision!r}")
+
+        clamp = meta.get("glp.clamp")
+        if clamp not in (None, "", "none"):
+            raise ValueError(f"{label}: glp.clamp={clamp!r} is not supported by this GLP v3 reader")
+        if "glp.stream_convention" in meta:
+            raise ValueError(f"{label}: glp.stream_convention is not supported by this GLP v3 reader")
+        for forbidden in _GLP_FORBIDDEN_METADATA_KEYS:
+            if forbidden in meta:
+                raise ValueError(f"{label}: unsupported GLP metadata key {forbidden!r}")
+
+        rank = _glp_int(meta, "glp.rank", required=False, default=1, label=label)
+        if not 1 <= rank <= MAX_GLP_RANK:
+            raise ValueError(f"{label}: glp.rank={rank}; supported rank is 1..{MAX_GLP_RANK}")
+        orthonormal = _glp_bool(meta, "glp.orthonormal", required=rank > 1, label=label)
+        if rank > 1 and orthonormal is not True:
+            raise ValueError(f"{label}: rank-{rank} GLP requires glp.orthonormal=true")
+
+        alpha_default = _glp_float(meta, "glp.alpha_default", default=1.0, label=label)
+        if alpha_default <= 0.0:
+            raise ValueError(f"{label}: glp.alpha_default={alpha_default} must be positive")
+        dir_scales = (
+            _glp_parse_float_list(meta["glp.dir_scales"], key="glp.dir_scales", expected_length=rank, label=label)
+            if "glp.dir_scales" in meta
+            else [1.0] * rank
+        )
+
+        grouped: dict[int, dict[int, bytes]] = {}
+        for name, (dims, payload) in raw_tensors.items():
+            if name.startswith("probe."):
+                raise ValueError(f"{label}: unsupported oblique GLP tensor {name!r}")
+            match = _GLP_DIRECTION_RE.fullmatch(name)
+            if match is None:
+                raise ValueError(f"{label}: unexpected GLP tensor key {name!r}")
+            layer_idx = int(match.group(1))
+            direction_idx = int(match.group(2) or 0)
+            if match.group(2) is not None and direction_idx == 0:
+                raise ValueError(f"{label}: {name!r} is not a canonical GLP direction name; use direction.{layer_idx}")
+            if layer_count is not None and layer_idx >= layer_count:
+                raise ValueError(f"{label}: direction.{layer_idx} lies outside the {layer_count}-layer decoder")
+            if dims != (hidden_size,):
+                raise ValueError(f"{label}: {name} has shape {dims}, expected ({hidden_size},)")
+            layer_dirs = grouped.setdefault(layer_idx, {})
+            if direction_idx in layer_dirs:
+                raise ValueError(f"{label}: duplicate GLP direction {name!r}")
+            layer_dirs[direction_idx] = payload
+
+        if not grouped:
+            raise ValueError(f"{label}: contains no direction.<N> tensors")
+        for layer_idx, layer_dirs in sorted(grouped.items()):
+            indices = sorted(layer_dirs)
+            if indices != list(range(len(indices))):
+                raise ValueError(f"{label}: layer {layer_idx} direction indices {indices} are not 0..k-1")
+        direction_counts = {len(layer_dirs) for layer_dirs in grouped.values()}
+        if len(direction_counts) != 1:
+            raise ValueError(f"{label}: direction count differs across layers: {sorted(direction_counts)}")
+        tensor_rank = next(iter(direction_counts))
+        if tensor_rank != rank:
+            raise ValueError(
+                f"{label}: glp.rank={rank} disagrees with {tensor_rank} direction(s) per layer"
+            )
+
+        declared_layers = meta.get("glp.layer_ids_zero_based")
+        if declared_layers is not None:
+            parsed_layers = _glp_parse_layer_ids(declared_layers, label=label)
+            if sorted(parsed_layers) != sorted(grouped):
+                raise ValueError(
+                    f"{label}: glp.layer_ids_zero_based ({sorted(parsed_layers)}) disagrees with direction tensors "
+                    f"({sorted(grouped)})"
+                )
+
+        content_sha = meta.get("glp.content_sha256")
+        if not isinstance(content_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", content_sha.strip()):
+            raise ValueError(f"{label}: missing or malformed glp.content_sha256")
+        hasher = hashlib.sha256()
+        for layer_idx in sorted(grouped):
+            for direction_idx in range(rank):
+                hasher.update(grouped[layer_idx][direction_idx])
+        if hasher.hexdigest() != content_sha.strip().lower():
+            raise ValueError(
+                f"{label}: glp.content_sha256 mismatch (expected {content_sha.strip().lower()}, got {hasher.hexdigest()})"
+            )
+
+        layer_scales = (
+            _glp_parse_layer_scales(meta["glp.layer_scales"], valid_layers=set(grouped), label=label)
+            if "glp.layer_scales" in meta
+            else {}
+        )
+
+        prepared: dict[int, GLPReadLayer] = {}
+        for layer_idx in sorted(grouped):
+            rows: list[torch.Tensor] = []
+            for direction_idx in range(rank):
+                payload = grouped[layer_idx][direction_idx]
+                vec = torch.frombuffer(bytearray(payload), dtype=torch.float32).clone()
+                norm = float(vec.norm().item())
+                if not bool(torch.isfinite(vec).all()) or abs(norm - 1.0) >= 1e-3:
+                    raise ValueError(
+                        f"{label}: direction.{layer_idx} row {direction_idx} must be finite and unit-norm "
+                        f"(got norm={norm:.6g}); refusing to renormalize"
+                    )
+                rows.append(vec)
+            basis = torch.stack(rows, dim=0).contiguous()
+            if rank > 1:
+                gram = basis @ basis.t()
+                off_diagonal = gram - torch.diag(torch.diag(gram))
+                if float(off_diagonal.abs().max().item()) > 1e-3:
+                    raise ValueError(
+                        f"{label}: layer {layer_idx} basis is not orthonormal "
+                        f"(max |cos| {float(off_diagonal.abs().max().item()):.3g})"
+                    )
+            layer_scale = layer_scales.get(layer_idx, 1.0)
+            strength = torch.tensor(
+                [alpha_default * dir_scales[j] * layer_scale for j in range(rank)],
+                dtype=torch.float32,
+            )
+            if not bool(torch.isfinite(strength).all()):
+                raise ValueError(f"{label}: layer {layer_idx} effective strength must be finite")
+            prepared[layer_idx] = GLPReadLayer(basis=basis, strength=strength).persist(device)
+        return cls(
+            layers=MappingProxyType(prepared),
+            sha256=digest,
+            format=GLP_V3_FORMAT,
+            rank=rank,
+            alpha_default=alpha_default,
+        )
 
 
 @triton.jit

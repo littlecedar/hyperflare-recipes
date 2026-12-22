@@ -1,3 +1,11 @@
+[ ] Qualify Mistral 5 GLP v3 learned-read steering (`--glp-steering`) exported-core
+    replay and native `flare run` serving on SM120 and SM121 (DGX Spark GB10),
+    including zero-scale bit-identity, per-request range clamping, mixed-batch
+    isolation, and weight-identity reuse checks. CPU contract tests and
+    `FLARE_RUN_CUDA_TESTS=1`-gated CUDA parity/CUDAGraph tests pass; close once
+    SM120/SM121 export and serving pass and `tests/mistral5/test_glp_read_steering.py`
+    remains green.
+
 [ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) on SM103 and SM121
     (non-FP8-TMA ViT fallback) and collapse temporary compatibility probes
     (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)

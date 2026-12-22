@@ -329,3 +329,44 @@ default checkpoint preparation.
   steering shifts at `0.5`/`1.0`, and 4-way concurrent mixed-batch isolation).
   TP4 and SM103/SM121 steering qualification remain open in
   [`docs/TODO.txt`](../TODO.txt).
+
+### GLP learned-read steering (v3)
+
+`--glp-steering PATH` loads a GLP v3 GGUF control vector and exposes the same
+per-request `core_parameters.steering_scale` in `[0.0, 1.0]` across text-forward
+graphs; it is mutually exclusive with `--steering-sidecar`. Loading is
+fail-closed. The GGUF v3 container must declare `glp.mode="project"`,
+`glp.spec_version=3`, `glp.hook_point="residual_stream_post_layer"` (with
+`glp.derived_at` absent or equal), the pinned NemoChonk Nano base model and
+revision (`mistralai/NemoChonk-Nano-95B-A7B-Preview` at
+`734979ee6f2e51b194a223139ce58b00f7a6dde2`), and a rank-1 through rank-3
+orthonormal basis (`glp.rank`, `glp.orthonormal=true` for rank > 1). Every
+selected layer must provide F32, finite, unit-norm `direction.N[.j]` tensors of
+width `dim`; rank-3 rows must be mutually orthogonal. `glp.layer_ids_zero_based`
+(when present) must match the tensor layers, and `glp.content_sha256` must
+recompute from the direction payloads in `(layer, direction)` order. Clamp,
+stream-convention, probe, and layer-bias metadata or probe tensors are rejected.
+`layers.N` indexes fused backbone blocks `0..len(blocks)-1` (`0..39` on Nano).
+Effective per-direction alpha is
+`glp.alpha_default * glp.dir_scales[j] * glp.layer_scales[N]`, multiplied by the
+per-request `steering_scale`.
+
+- **Application site:** The projection mirrors msuiche's learned-read adapter
+  (`read_project_patch.py`): it runs in FP32 on each learned wide-residual read
+  mixture `y = sum_s sigmoid(read_logit_s) * h_s` before RMSNorm, only at the
+  block-final fused write/read transitions (the next block's mixer and shortcut
+  reads, or the final readout on the last block). The block-input `entry_read`
+  and the intra-block mixer-to-FFN read stay unsteered; the MTP drafter and
+  Pixtral vision encoder are untouched. Dual-read transitions project both
+  reads with the writing block's basis. Rows with `steering_scale == 0.0` skip
+  the projection path, preserving the unsteered kernel's bits.
+- **Weight identity and qualification:** GLP tensors are declared as model
+  weights; the GGUF file SHA-256 is recorded as
+  `mistral5.glp_steering_sha256` in target weight identity and
+  `glp_steering_sha256` in the compiled forward namespace, so
+  `--reuse-weights` never mixes unsteered cores or different vectors. CPU
+  contract/loader/projection tests and
+  `FLARE_RUN_CUDA_TESTS=1`-gated CUDA parity and `CUDAGraph` capture tests live
+  in `tests/mistral5/test_glp_read_steering.py`. SM120/SM121 exported-core
+  replay and native `flare run` qualification for GLP steering remain open in
+  [`docs/TODO.txt`](../TODO.txt).
